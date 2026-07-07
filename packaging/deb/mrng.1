@@ -1,0 +1,73 @@
+.TH MRNG 1 "July 2026" "mrng 1.1.0" "User Commands"
+.SH NAME
+mrng \- multi-source zero-trust random number generator
+.SH SYNOPSIS
+.B mrng
+[\fB\-n\fR \fIBYTES\fR] [\fB\-x\fR | \fB\-r\fR] [\fB\-s\fR]
+[\fB\-L\fR \fISTRING\fR] [\fB\-\-no\-os\fR] [\fB\-\-no\-jitter\fR]
+[\fB\-\-no\-hw\fR] [\fB\-\-no\-env\fR]
+.SH DESCRIPTION
+.B mrng
+pools entropy from multiple independent sources under a per-source credit
+model in which no single source is trusted. Output is emitted only if the
+credited entropy remains at or above 256 bits after zeroing the single
+most-credited source, i.e. security holds even if the most-trusted source
+is fully adversarial. Hardware RNG instructions (RDSEED/RDRAND) are mixed
+into the pool but credited at zero. If the seeding condition cannot be
+met,
+.B mrng
+refuses to emit and exits with status 3.
+.SH OPTIONS
+.TP
+.BI \-n " BYTES"
+Number of output bytes (default 32).
+.TP
+.B \-x
+Hexadecimal output (default).
+.TP
+.B \-r
+Raw binary output, suitable for piping into a test battery.
+.TP
+.B \-s
+Print the per-source credit and health report to standard error.
+.TP
+.BI \-L " STRING"
+Mix STRING into the pool as local contributory material (zero credit).
+.TP
+.B \-\-no\-os
+Disable the OS entropy collector (getrandom(2) / /dev/urandom).
+.TP
+.B \-\-no\-jitter
+Disable the CPU timing-jitter collector.
+.TP
+.B \-\-no\-hw
+Disable RDSEED/RDRAND collection (it carries zero credit regardless).
+.TP
+.B \-\-no\-env
+Disable the environmental trace collector.
+.SH EXIT STATUS
+0 on success, 1 on usage error, 2 if the cryptographic known-answer
+self-test fails, 3 if the seeding condition cannot be met, 4 on
+generation failure.
+.SH EXAMPLES
+Generate a 256-bit key in hex:
+.PP
+.nf
+    mrng \-n 32
+.fi
+.PP
+Pipe a mebibyte of raw output into a statistical test battery:
+.PP
+.nf
+    mrng \-r \-n 1048576 | ent
+.fi
+.PP
+Demonstrate the refusal: a single credited source can never satisfy
+the seeding condition, no matter how much it contributes:
+.PP
+.nf
+    mrng \-\-no\-jitter; echo $?
+.fi
+.SH SEE ALSO
+.BR getrandom (2),
+.BR random (4)

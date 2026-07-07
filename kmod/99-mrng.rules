@@ -1,0 +1,4 @@
+# /dev/mrng: world-readable, world-writable.
+# Writes are contributory (zero credit) and structurally cannot reduce pool
+# entropy, so open write access is by design, not oversight.
+KERNEL=="mrng", MODE="0666"

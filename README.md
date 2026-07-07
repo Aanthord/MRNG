@@ -42,13 +42,15 @@ Statistical tests cannot prove a source is random; they can only prove it is bro
 
 The pool is a 256-bit chaining value updated by inlined HMAC-SHA256 with domain-separated labels, a source tag, and a monotonic counter: `pool' = HMAC(pool, "mrng.mix.v1" ‖ src ‖ ctr ‖ data)`. Seeding extracts an output key: `key = HMAC(pool, "mrng.extract.v1")`. Output is HKDF-style expansion under per-call and per-block counters, and after every generate call a forward ratchet replaces the key: `key' = HMAC(key, "mrng.ratchet.v1" ‖ ctr)`. The old key is unrecoverable, so a state compromise at time T does not expose anything emitted before T (backtracking resistance), and fresh gathering restores security after T. All intermediate secrets are wiped with a volatile-pointer memwipe.
 
-The SHA-256/HMAC core is self-contained (FIPS 180-4 / 198-1, known-answer tested against FIPS and RFC 4231 vectors at every init), constant-time with respect to input data, and carries no dependencies — the entire project is five C files and a Makefile.
+The SHA-256/HMAC core is self-contained (FIPS 180-4 / 198-1, known-answer tested against FIPS and RFC 4231 vectors at every init), constant-time with respect to input data, and carries no dependencies — the project has no external dependencies beyond libc (and libm for the test battery).
 
 ## Build
 
 ```sh
 make          # builds ./mrng (CLI) and ./mrng_test
 make test     # runs the suite, including the falsifiers
+make coverage # full coverage pass (see COVERAGE.md)
+make deb      # builds dist/mrng_<version>_amd64.deb
 ```
 
 On non-x86 targets drop the RDRAND/RDSEED flags; the hardware collector compiles out cleanly:
@@ -116,6 +118,14 @@ MRNG defends against: a backdoored or defective hardware RNG; a compromised, obs
 
 MRNG does not defend against: an adversary with arbitrary read/write in your process (nothing does); *all* credited sources being simultaneously adversarial (the model is any-one-hostile; run more independent credited sources if your model is harsher — the accounting already supports it); or side channels in the surrounding application.
 
+## Coverage
+
+`make coverage` drives three layers — the unit suite, the full CLI flag matrix with refusal exit codes asserted, and an `LD_PRELOAD` fault-injection shim that forces `getrandom(2)`, `/dev/urandom`, and `CLOCK_MONOTONIC_RAW` failures to reach the OS-failure branches a healthy system never takes. Current figures: 97.4% / 98.0% / 90.7% line coverage on `sha256.c` / `mrng.c` / `main.c`, with 100% branch coverage on `sha256.c` and `main.c`. Every residual uncovered line is a defensive path unreachable without a broken SHA-256, a cpuid-masked CPU, or hardware entropy underflow — **100% of reachable code is covered**, and each residual line is individually justified in [COVERAGE.md](COVERAGE.md). The fault-injection shim lives outside the library: the code measured is byte-identical to the code shipped, with no test hooks in production paths.
+
+## Packaging
+
+`make deb` produces `dist/mrng_1.0.0_amd64.deb` containing `/usr/bin/mrng`, the static library `libmrng.a`, headers under `/usr/include/mrng/`, a man page, and Debian-format changelog and copyright files. The build script runs the full test suite before staging — an untested build cannot be packaged. Set the real maintainer email and homepage in `packaging/deb/control` and `packaging/deb/changelog` (both carry `CHANGE-ME` placeholders) before publishing to a repository.
+
 ## Status and scope
 
 The construction is conservative and standard — HMAC-SHA256 extract/expand, SP 800-90B-style continuous health tests, contributory mixing — but **this module has not been through CAVP/CMVP validation**. For deployments that require validated cryptography, use MRNG as the distrust-enforcing seeding layer in front of a validated DRBG: that placement preserves the any-one-source-hostile guarantee while keeping the compliance boundary clean.
@@ -123,3 +133,63 @@ The construction is conservative and standard — HMAC-SHA256 extract/expand, SP
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+
+## /dev/mrng (kernel module)
+
+`kmod/` provides MRNG as a misc character device with the identical doctrine
+in-kernel: `read()` generates and refuses (`-EAGAIN`/`-EIO`) unless credited
+entropy survives loss of the single most-credited source; `write()` is a
+zero-credit contributory mix open to all users (structurally cannot hurt);
+`ioctl(MRNG_IOC_STATUS)` returns the credit ledger. The SHA-256/HMAC
+extractor is the same translation unit as userspace, bit-for-bit. In-kernel
+sources: kernel CRNG (credit 0.5 b/B), ktime jitter (0.125 b/B), RDSEED via
+arch_get_random_seed_long(s) (ZERO), environmental trace (ZERO), write(2)
+(ZERO). Build on the target box against its kernel headers; DKMS files
+included. See kmod/README.md. (Not compiled in the sandbox that assembled
+this repo - no kernel headers there.)
+
+## Validation pipeline - structure first
+
+Statistical tests falsify; they never certify. Marginal suites (ent,
+dieharder) see per-sample distributions; real backdoors live in the JOINT
+distribution across samples (Dual_EC in successive-output relationships,
+LCG hyperplanes, MT linearity over GF(2)). So validation runs
+upper-dimensional analysis FIRST:
+
+    make validate
+
+1. **Battery falsifier controls** - `mrng-udtest --gen randu` and
+   `--gen counter` MUST fail, or the battery itself is broken. (RANDU
+   fails on lagged pairs, birthday spacings, and shows fractal-density
+   collapse D=2.79 at embed d=3 fine scale - just below its inter-plane
+   spacing 1/sqrt(118).)
+2. **mrng-udtest on live MRNG output** - serial d-dimensional
+   equidistribution, lagged pairs, Marsaglia birthday spacings, GF(2)
+   matrix rank, Grassberger-Procaccia correlation dimension (fractal
+   density) at d in {2,3,4,6,8} x two scale bands with the analytic
+   Chebyshev-norm expectation q(r)=2r-r^2 (so E[D-hat]=d exactly, edge
+   effects included), and serial correlation across strides.
+3. **Marginal suites** where installed: ent, dieharder.
+
+Current result on 8 MiB of MRNG output: 28/28 no structure detected
+(not a certification), D-hat within ~1% of every embedding dimension at
+both scales.
+
+## Packaging
+
+- **Debian/Ubuntu**: `dist/mrng_1.1.0-1_amd64.deb` (built with dpkg-deb).
+- **RHEL/Fedora/SUSE**: `pkg/mrng.spec` + `dist/mrng-1.1.0.tar.gz`;
+  build on target with `rpmbuild -ta dist/mrng-1.1.0.tar.gz` or
+  `rpmbuild -ba pkg/mrng.spec` (the sandbox that assembled this release
+  has no rpmbuild, so the binary rpm is built on your side - the spec is
+  complete).
+- Both install the binaries, libmrng.a, headers, docs, the udev rule, and
+  the kmod+DKMS sources under /usr/src/mrng-1.1.0.
+
+## Coverage
+
+See COVERAGE.md: mrng.c 97.68% lines / 94.44% branches, sha256.c 97.37% /
+100%, main.c 90.74% / 100%, with LD_PRELOAD fault injection for OS-failure
+paths and every residual uncovered line itemized (KAT-failure defensive
+paths and broken-silicon arms only).

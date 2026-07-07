@@ -213,6 +213,161 @@ static void t9_local_mix_contributes(void)
     mrng_destroy(&b);
 }
 
+/* T10: HMAC long-key path (key > block size gets pre-hashed) and
+ * streaming-vs-oneshot equivalence across irregular chunk boundaries. */
+static void t10_sha256_edges(void)
+{
+    /* RFC 4231 test case 6: 131-byte key of 0xaa. */
+    static const uint8_t v[SHA256_DIGEST_SIZE] = {
+        0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f,
+        0x0d, 0x8a, 0x26, 0xaa, 0xcb, 0xf5, 0xb7, 0x7f,
+        0x8e, 0x0b, 0xc6, 0x21, 0x37, 0x28, 0xc5, 0x14,
+        0x05, 0x46, 0x04, 0x0f, 0x0e, 0xe3, 0x7f, 0x54
+    };
+    uint8_t key[131], d1[SHA256_DIGEST_SIZE], d2[SHA256_DIGEST_SIZE];
+    uint8_t msg[1000];
+    size_t i;
+
+    memset(key, 0xaa, sizeof(key));
+    hmac_sha256(key, sizeof(key),
+                "Test Using Larger Than Block-Size Key - Hash Key First", 54,
+                d1);
+    CHECK(memcmp(d1, v, sizeof(v)) == 0,
+          "T10 HMAC with key longer than block size (RFC 4231 TC6)");
+
+    for (i = 0; i < sizeof(msg); i++)
+        msg[i] = (uint8_t)(i * 251 + 13);
+    sha256(msg, sizeof(msg), d1);
+    {
+        sha256_ctx c;
+        size_t off = 0;
+        static const size_t chunks[] = { 1, 3, 63, 64, 65, 128, 500, 176 };
+        sha256_init(&c);
+        for (i = 0; i < sizeof(chunks) / sizeof(chunks[0]); i++) {
+            sha256_update(&c, msg + off, chunks[i]);
+            off += chunks[i];
+        }
+        sha256_final(&c, d2);
+    }
+    CHECK(memcmp(d1, d2, sizeof(d1)) == 0,
+          "T10 streaming hash equals one-shot across odd chunk sizes");
+}
+
+/* T11: a tripped health state short-circuits immediately on re-entry. */
+static void t11_health_reentry(void)
+{
+    mrng_health h;
+    uint8_t stuck[64], fresh[4] = { 1, 2, 3, 4 };
+    memset(&h, 0, sizeof(h));
+    h.rct_cutoff = 31; h.apt_window = 512; h.apt_cutoff = 330;
+    memset(stuck, 0x42, sizeof(stuck));
+    mrng_health_check(&h, stuck, sizeof(stuck));
+    CHECK(h.tripped && mrng_health_check(&h, fresh, sizeof(fresh)) == 1,
+          "T11 tripped state is sticky and short-circuits");
+}
+
+/* T12: zero-length local mix is a no-op on the pool. */
+static void t12_zero_length_mix(void)
+{
+    mrng_ctx ctx;
+    uint8_t before[MRNG_STATE_SIZE];
+    mrng_init(&ctx);
+    memcpy(before, ctx.pool, sizeof(before));
+    mrng_mix_local(&ctx, "", 0);
+    CHECK(memcmp(before, ctx.pool, sizeof(before)) == 0 &&
+          ctx.sources[MRNG_SRC_LOCAL].bytes_contributed == 0,
+          "T12 zero-length contribution is a no-op");
+    mrng_destroy(&ctx);
+}
+
+/* T13: out-of-range ids and the LOCAL-source guard are safe no-ops. */
+static void t13_id_guards(void)
+{
+    mrng_ctx ctx;
+    mrng_init(&ctx);
+    mrng_set_credit(&ctx, (mrng_source_id)MRNG_MAX_SOURCES, 999);
+    mrng_set_enabled(&ctx, (mrng_source_id)MRNG_MAX_SOURCES, 0);
+    mrng_set_enabled(&ctx, MRNG_SRC_LOCAL, 0); /* guarded: stays enabled */
+    CHECK(ctx.sources[MRNG_SRC_LOCAL].enabled == 1,
+          "T13 LOCAL source cannot be disabled; bad ids are no-ops");
+    mrng_destroy(&ctx);
+}
+
+/* T14: a failed self-test is a hard stop for both seed and generate. */
+static void t14_selftest_gate(void)
+{
+    mrng_ctx ctx;
+    uint8_t buf[16];
+    mrng_init(&ctx);
+    ctx.selftest_ok = 0;              /* simulate KAT failure */
+    CHECK(mrng_seed(&ctx, 10) == -1,
+          "T14 seed refuses when self-test failed");
+    ctx.seeded = 1;                    /* even 'seeded' cannot override it */
+    CHECK(mrng_generate(&ctx, buf, sizeof(buf)) != 0,
+          "T14 generate refuses when self-test failed");
+    mrng_destroy(&ctx);
+}
+
+/* T15: with every collector disabled, seed reports dead-pool (-2)
+ * instead of spinning. */
+static void t15_no_collectors(void)
+{
+    mrng_ctx ctx;
+    mrng_init(&ctx);
+    mrng_set_enabled(&ctx, MRNG_SRC_OS, 0);
+    mrng_set_enabled(&ctx, MRNG_SRC_JITTER, 0);
+    mrng_set_enabled(&ctx, MRNG_SRC_HWRNG, 0);
+    mrng_set_enabled(&ctx, MRNG_SRC_ENV, 0);
+    CHECK(mrng_seed(&ctx, 10) == -2,
+          "T15 seed fails fast with no live collectors");
+    mrng_destroy(&ctx);
+}
+
+/* T16: accessors and the status report, including truncation handling
+ * and the TRIPPED marker. */
+static void t16_report(void)
+{
+    mrng_ctx ctx;
+    char big[2048], tiny[8], one[1];
+    uint8_t stuck[64];
+    mrng_init(&ctx);
+    mrng_seed(&ctx, 200);
+
+    CHECK(mrng_credited_bits(&ctx) >= mrng_credited_bits_worst_case(&ctx),
+          "T16 total credited >= worst-case credited");
+
+    /* Trip LOCAL so the report exercises the TRIPPED branch. */
+    mrng_set_credit(&ctx, MRNG_SRC_LOCAL, 128);
+    memset(stuck, 0, sizeof(stuck));
+    mrng_mix_local(&ctx, stuck, sizeof(stuck));
+
+    mrng_report(&ctx, big, sizeof(big));
+    CHECK(strstr(big, "survives-worst-source=YES") != NULL &&
+          strstr(big, "TRIPPED") != NULL,
+          "T16 report shows falsifier verdict and tripped source");
+
+    mrng_report(&ctx, tiny, sizeof(tiny));
+    mrng_report(&ctx, one, sizeof(one));
+    CHECK(tiny[sizeof(tiny) - 1] == '\0' && one[0] == '\0',
+          "T16 report never overruns or leaves buffers unterminated");
+    mrng_destroy(&ctx);
+}
+
+/* T17: seed is idempotent - a second call succeeds immediately at round
+ * zero without gathering. */
+static void t17_seed_idempotent(void)
+{
+    mrng_ctx ctx;
+    uint64_t mixes;
+    mrng_init(&ctx);
+    mrng_seed(&ctx, 200);
+    mixes = ctx.mix_counter;
+    CHECK(mrng_seed(&ctx, 200) == 0 && ctx.mix_counter == mixes,
+          "T17 re-seed with satisfied condition gathers nothing");
+    mrng_destroy(&ctx);
+}
+
+
 int main(void)
 {
     printf("MRNG test suite\n===============\n");
@@ -225,6 +380,14 @@ int main(void)
     t7_trip_revokes_credit();
     t8_output_sanity();
     t9_local_mix_contributes();
+    t10_sha256_edges();
+    t11_health_reentry();
+    t12_zero_length_mix();
+    t13_id_guards();
+    t14_selftest_gate();
+    t15_no_collectors();
+    t16_report();
+    t17_seed_idempotent();
     printf("===============\n%s (%d failure%s)\n",
            failures ? "FAILED" : "ALL TESTS PASSED",
            failures, failures == 1 ? "" : "s");

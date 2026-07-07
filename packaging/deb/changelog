@@ -1,0 +1,10 @@
+mrng (1.1.0) unstable; urgency=medium
+
+  * Initial release.
+  * Multi-source entropy pool with per-source credit accounting.
+  * Worst-source-hostile seeding condition enforced structurally.
+  * SP 800-90B continuous health tests with retroactive credit revocation.
+  * HMAC-SHA256 extract/expand with forward ratchet.
+  * CLI, static library, headers, man page.
+
+ -- Michael A. Doran Jr. <CHANGE-ME@pinnaclequantum.example>  Tue, 07 Jul 2026 12:00:00 +0300
