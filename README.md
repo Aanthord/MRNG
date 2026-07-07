@@ -16,19 +16,28 @@ As of 1.2.0 the same doctrine applies to the cryptography itself:
 
 **No single hash primitive is trusted either.** Every pool operation runs through two independent chains — HMAC-SHA-256 and keyed BLAKE2s — and every output block is the XOR of the two PRF streams. Predicting MRNG output requires breaking *both* design families at once. See [No single primitive is trusted](#no-single-primitive-is-trusted) below.
 
+And as of 1.3.0 the doctrine reaches the entropy claims themselves:
+
+**No entropy rate is assumed; it is measured.** Raw timing sources are assessed with an SP 800-90B min-entropy estimate before their credit rate is set, their raw samples are exportable for independent offline assessment, fresh entropy keeps folding in after seeding (auto-reseed), and a strict mode bounds output by harvested worst-case entropy — the honest definition of a true RNG's output rate.
+
 ## Architecture
 
 ### Sources and the credit model
 
 MRNG separates two things that most entropy pools conflate: *mixing* a source and *believing* a source. Every source is mixed; almost none are believed.
 
-| Source | What it is | Default credit |
+| Source | What it is | Credit (ceiling) |
 |---|---|---|
 | `os` | `getrandom(2)` / `/dev/urandom` | 0.5 bits per byte (1/16 of face value) |
-| `jitter` | CPU timing-jitter harvester (software, vendor-independent), **raw samples** | 1/16 bit per sample byte |
+| `jitter` | CPU timing-jitter harvester (software, vendor-independent), **raw samples** | ≤ 1/16 bit per sample, **measured** |
+| `sched` | timer/scheduler wakeup-latency noise (`clock_nanosleep` overshoot), **raw samples** | ≤ 1/16 bit per sample, **measured** |
 | `hwrng` | RDSEED/RDRAND when present | **zero** — mixed, never believed |
 | `env` | pids, clocks, ASLR addresses — instance binding / replay divergence | **zero** |
 | `local` | caller-supplied contributory secret | **zero** unless the caller vouches |
+
+For the raw timing sources the table is a **ceiling, not a grant**: at first seeding each one is assessed — a block of its raw samples is measured with an SP 800-90B most-common-value min-entropy estimate (over the samples and their lag-1/lag-2 deltas, with a 99%-confidence bound, rounded down) — and the effective rate becomes `min(ceiling, measured/4)`. A stuck clock, a coarse virtualized timer, or a deterministic pattern measures at ~0 and earns ~0, no matter what the table says. Measurement can only lower trust, never raise it, and estimation only falsifies — a PRNG measures at full entropy, which is why the measured floor sits *under* the health tests and the worst-source-hostile accounting rather than replacing them. The two timing sources use different noise mechanisms — execution/memory-hierarchy timing for `jitter`, timer-interrupt and scheduler wakeup latency for `sched` — so the falsifier's "any one source hostile" subtraction has real physical independence to lean on.
+
+Raw samples are exportable for independent offline assessment (`mrng --raw jitter -r -n 1000000 | ea_non_iid`), because an entropy claim nobody else can measure is just marketing.
 
 The credited foundation is deliberately software: the OS pool (which itself aggregates many physical sources) and a timing-jitter harvester that measures the variance of the CPU doing deliberately unpredictable memory-and-branch work. That variance comes from thermal noise, memory contention, and micro-architectural state that no single vendor controls end to end. It is slow — and that is fine, because this is a *seeding* architecture: the extract/expand output stage does the fast work.
 
@@ -69,6 +78,13 @@ Both cores are self-contained, constant-time with respect to input data (data-in
 
 Each pool is a 256-bit chaining value updated with domain-separated labels, a source tag, and a monotonic counter, as above. Seeding extracts the two output keys: `key_A = HMAC-SHA256(pool_A, "mrng.sha2.extract.v2")`, `key_B = BLAKE2s(pool_B, "mrng.b2s.extract.v2")`. Output is HKDF-style expansion under per-call and per-block counters through the XOR combiner, and after every generate call a forward ratchet replaces both keys: `key' = PRF(key, ratchet-label ‖ ctr)`, each chain through its own primitive. The old keys are unrecoverable, so a state compromise at time T does not expose anything emitted before T (backtracking resistance), and fresh gathering restores security after T. All intermediate secrets are wiped with a volatile-pointer memwipe.
 
+### Reseeding and the strict (entropy-bounded) mode
+
+A seeded pool is not a license to expand forever. Two mechanisms keep fresh physical entropy flowing:
+
+* **Auto-reseed**: past a configurable output interval (default 1 MiB), `mrng_generate()` folds a fresh gather round into both pools and re-derives the keys, chained through the old keys — `key' = PRF(key_old, reseed-label ‖ pool)` — so a reseed can never leave the keys weaker than the ordinary ratchet, while fresh entropy restores security after a state compromise.
+* **Strict mode** (`mrng_generate_strict()`, CLI `--strict`): true-RNG semantics. Every call opens a fresh-entropy epoch and refuses to emit until the credit harvested *within that call* — counted with the single largest fresh contributor zeroed, the same falsifier as seeding — reaches **2× the requested bits**. Only then do the pools fold into the keys and the bytes come out. Output rate is bounded by harvest rate: every strict byte is backed at least 2:1 by newly gathered, health-tested, measured entropy. Slow by design; that is the honest price of the claim.
+
 ## Build
 
 ```sh
@@ -92,8 +108,12 @@ make CFLAGS="-O2 -Wall -Wextra -std=c11"
 ./mrng -r -n 1048576 | ent  # 1 MiB raw, piped into a test battery
 ./mrng -s -n 32             # print the per-source credit report to stderr
 ./mrng -L "$(cat /secret)"  # bind a local contributory secret
+./mrng --strict -n 32       # entropy-bounded output: >=2 fresh worst-case
+                            # bits harvested per emitted bit (slow, honest)
+./mrng --raw jitter -r -n 1000000 > raw.bin   # raw noise samples for
+                            # offline SP 800-90B assessment (ea_non_iid)
 ./mrng --no-hw              # drop RDSEED/RDRAND entirely (zero-credit anyway)
-./mrng --no-jitter          # deliberately break the seeding condition
+./mrng --no-jitter --no-sched  # deliberately break the seeding condition
 ```
 
 That last one is worth running once, because the refusal is the whole point:
@@ -135,7 +155,7 @@ mrng_set_credit(&ctx, MRNG_SRC_LOCAL, 128);  /* 0.5 bits per bit */
 
 ## The test suite is the argument
 
-`make test` runs eighteen test groups. T3 is the one that matters most: it proves that with only one credited source, *no amount* of contribution can ever satisfy the seeding condition. T5 proves the hardware RNG's credit is exactly zero and that its presence or absence cannot change seedability. T7 proves a health-test trip revokes credit retroactively. T18 is the combiner falsifier: it independently recomputes both per-primitive PRF streams and verifies the emitted block is exactly their XOR — and equals neither stream alone — so no quiet rewrite can make the output depend on a single hash family. These are falsifiers — they demonstrate the generator's distrust is load-bearing, not decorative. If someone patches the credit accounting to quietly trust a single source, T3 fails; if someone reworks the output path to lean on one primitive, T18 fails, and the build goes red.
+`make test` runs twenty-two test groups. T3 is the one that matters most: it proves that with only one credited source, *no amount* of contribution can ever satisfy the seeding condition. T5 proves the hardware RNG's credit is exactly zero and that its presence or absence cannot change seedability. T7 proves a health-test trip revokes credit retroactively. T18 is the combiner falsifier: it independently recomputes both per-primitive PRF streams and verifies the emitted block is exactly their XOR — and equals neither stream alone — so no quiet rewrite can make the output depend on a single hash family. These are falsifiers — they demonstrate the generator's distrust is load-bearing, not decorative. If someone patches the credit accounting to quietly trust a single source, T3 fails; if someone reworks the output path to lean on one primitive, T18 fails; T19 proves the entropy estimator actually falsifies (constant, ramp, and alternator streams must measure zero); T21 proves strict mode refuses when fresh harvest cannot survive the worst source — and the build goes red.
 
 ## Threat model, stated plainly
 
@@ -145,11 +165,11 @@ MRNG does not defend against: an adversary with arbitrary read/write in your pro
 
 ## Coverage
 
-`make coverage` drives three layers — the unit suite, the full CLI flag matrix with refusal exit codes asserted, and an `LD_PRELOAD` fault-injection shim that forces `getrandom(2)`, `/dev/urandom`, and `CLOCK_MONOTONIC_RAW` failures to reach the OS-failure branches a healthy system never takes. Current figures: 97.4% / 97.7% / 93.9% / 90.7% line coverage on `sha256.c` / `mrng.c` / `blake2s.c` / `main.c`, with 100% branch coverage on `sha256.c`, `blake2s.c`, and `main.c`. Every residual uncovered line is a defensive path unreachable without a broken SHA-256 or BLAKE2s, a cpuid-masked CPU, or hardware entropy underflow — **100% of reachable code is covered**, and each residual line is individually justified in [COVERAGE.md](COVERAGE.md). The fault-injection shim lives outside the library: the code measured is byte-identical to the code shipped, with no test hooks in production paths.
+`make coverage` drives three layers — the unit suite, the full CLI flag matrix with refusal exit codes asserted, and an `LD_PRELOAD` fault-injection shim that forces `getrandom(2)`, `/dev/urandom`, and `CLOCK_MONOTONIC_RAW` failures to reach the OS-failure branches a healthy system never takes. Current figures: 97.4% / 96.7% / 93.9% / 96.7% / 94.7% line coverage on `sha256.c` / `mrng.c` / `blake2s.c` / `est90b.c` / `main.c`, with 100% branch coverage on `sha256.c`, `blake2s.c`, `est90b.c`, and `main.c`. Every residual uncovered line is a defensive path unreachable without a broken SHA-256 or BLAKE2s, a cpuid-masked CPU, or hardware entropy underflow — **100% of reachable code is covered**, and each residual line is individually justified in [COVERAGE.md](COVERAGE.md). The fault-injection shim lives outside the library: the code measured is byte-identical to the code shipped, with no test hooks in production paths.
 
 ## Packaging
 
-`./packaging/deb/build-deb.sh` produces `dist/mrng_1.2.0-1_amd64.deb` containing `/usr/bin/mrng`, the static library `libmrng.a`, headers under `/usr/include/mrng/`, a man page, and Debian-format changelog and copyright files. The build script runs the full test suite before staging — an untested build cannot be packaged. Set the real maintainer email and homepage in `packaging/deb/control` and `packaging/deb/changelog` (both carry `CHANGE-ME` placeholders) before publishing to a repository.
+`./packaging/deb/build-deb.sh` produces `dist/mrng_1.3.0-1_amd64.deb` containing `/usr/bin/mrng`, the static library `libmrng.a`, headers under `/usr/include/mrng/`, a man page, and Debian-format changelog and copyright files. The build script runs the full test suite before staging — an untested build cannot be packaged. Set the real maintainer email and homepage in `packaging/deb/control` and `packaging/deb/changelog` (both carry `CHANGE-ME` placeholders) before publishing to a repository.
 
 ## Status and scope
 
@@ -186,7 +206,14 @@ upper-dimensional analysis FIRST:
     make validate
 
 1. **Battery falsifier controls** - `mrng-udtest --gen randu` and
-   `--gen counter` MUST fail, or the battery itself is broken. (RANDU
+   `--gen counter` MUST fail, or the battery itself is broken.
+   Then the **interleave control**: RANDU bit-interleaved with four good
+   streams (pattern B1 C1 A1 D1 E1...) must PASS the battery - the
+   structure is out of the tests' coordinate frame - while the stride-5
+   extraction of the *same bytes* must FAIL, having recovered RANDU
+   bit-exactly. Permanent proof that a clean verdict certifies nothing:
+   structure must be destroyed by a keyed extractor, not relocated by a
+   permutation. (RANDU
    fails on lagged pairs, birthday spacings, and shows fractal-density
    collapse D=2.79 at embed d=3 fine scale - just below its inter-plane
    spacing 1/sqrt(118).)
@@ -204,20 +231,21 @@ both scales.
 
 ## Packaging
 
-- **Debian/Ubuntu**: `dist/mrng_1.2.0-1_amd64.deb`, built with
+- **Debian/Ubuntu**: `dist/mrng_1.3.0-1_amd64.deb`, built with
   `packaging/deb/build-deb.sh` (dpkg-deb; the script runs the full test
   suite before staging - an untested build cannot be packaged).
-- **RHEL/Fedora/SUSE**: `pkg/mrng.spec` + `dist/mrng-1.2.0.tar.gz`;
-  build on target with `rpmbuild -ta dist/mrng-1.2.0.tar.gz` or
+- **RHEL/Fedora/SUSE**: `pkg/mrng.spec` + `dist/mrng-1.3.0.tar.gz`;
+  build on target with `rpmbuild -ta dist/mrng-1.3.0.tar.gz` or
   `rpmbuild -ba pkg/mrng.spec` (the sandbox that assembled this release
   has no rpmbuild, so the binary rpm is built on your side - the spec is
   complete).
 - Both install the binaries, libmrng.a, headers, docs, the udev rule, and
-  the kmod+DKMS sources under /usr/src/mrng-1.2.0.
+  the kmod+DKMS sources under /usr/src/mrng-1.3.0.
 
 ## Coverage
 
-See COVERAGE.md: mrng.c 97.66% lines / 94.37% branches, sha256.c 97.37% /
-100%, blake2s.c 93.86% / 100%, main.c 90.74% / 100%, with LD_PRELOAD fault
-injection for OS-failure paths and every residual uncovered line itemized
-(KAT-failure defensive paths and broken-silicon arms only).
+See COVERAGE.md: mrng.c 96.71% lines / 97.20% branches, sha256.c 97.37% /
+100%, blake2s.c 93.86% / 100%, est90b.c 96.72% / 100%, main.c 94.68% /
+100%, with LD_PRELOAD fault injection for OS-failure paths and every
+residual uncovered line itemized (KAT-failure defensive paths and
+broken-silicon arms only).

@@ -1,5 +1,5 @@
 Name:           mrng
-Version:        1.2.0
+Version:        1.3.0
 Release:        1%{?dist}
 Summary:        Multi-source RNG with zero-trust entropy credit accounting
 License:        MIT
@@ -42,10 +42,15 @@ make test
 /usr/include/mrng/blake2s.h
 /usr/share/doc/mrng/README.md
 /usr/share/doc/mrng/LICENSE
-/usr/src/mrng-1.2.0/
+/usr/src/mrng-1.3.0/
 /lib/udev/rules.d/99-mrng.rules
 
 %changelog
+* Tue Jul 07 2026 Michael A. Doran Jr. <ceo@pinnaclequantum.example> - 1.3.0-1
+- measured entropy: 90B MCV assessment gates credit (table is a ceiling)
+- new "sched" timer-latency noise source; raw export via --raw for ea_non_iid
+- auto-reseed + strict entropy-bounded output mode (--strict)
+- interleave falsifier control in validate; tests T19-T22
 * Tue Jul 07 2026 Michael A. Doran Jr. <ceo@pinnaclequantum.example> - 1.2.0-1
 - dual-primitive extraction: HMAC-SHA-256 x BLAKE2s XOR combiner everywhere
 - BLAKE2s core with keyed mode + KAT self-test (both cores must pass)

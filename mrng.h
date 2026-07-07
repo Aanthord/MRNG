@@ -55,6 +55,14 @@
  *      primitive must come from an unrelated design family AND an
  *      unrelated selection process, or the hedge is theater.
  *
+ *   7. Entropy claims are MEASURED, not assumed. Raw noise sources are
+ *      assessed at first seeding with an SP 800-90B min-entropy
+ *      estimate over their raw samples; the static credit rate is only
+ *      a ceiling, and the effective rate is the measured floor divided
+ *      by a safety factor. Raw samples are exportable for independent
+ *      offline assessment (mrng_collect_raw / CLI --raw). Measurement
+ *      can falsify a source's claim; nothing can certify it.
+ *
  * WHAT THIS IS NOT:
  *   - Not a NIST-validated DRBG. The construction is conservative and
  *     standard (extract/expand, PRF combiner, 90B-style health tests) but
@@ -106,7 +114,12 @@ typedef enum {
                                CREDIT: ZERO (binding/trace only)          */
     MRNG_SRC_LOCAL    = 4,  /* caller-supplied contributory secret.
                                CREDIT: ZERO by default (caller may raise) */
-    MRNG_SRC__COUNT   = 5
+    MRNG_SRC_SCHED    = 5,  /* timer/scheduler noise: measured latency of
+                               short clock_nanosleep(2) calls. RAW samples.
+                               Different noise mechanism from JITTER
+                               (timer interrupt + scheduler + power state
+                               vs. microarchitectural execution timing)   */
+    MRNG_SRC__COUNT   = 6
 } mrng_source_id;
 
 /* ------------------------------------------------------------------ */
@@ -116,14 +129,42 @@ typedef enum {
 /* Credited min-entropy, expressed in BITS PER BYTE OF INPUT, scaled by
  * 256 for fixed-point: credited_bits = bytes * credit_x256 / 256, so
  * 2048 = full credit (8 bits/byte), 256 = 1 bit/byte, 0 = zero credit.
- * Defaults are deliberately conservative:
+ *
+ * For the raw noise sources (JITTER, SCHED) the static rate below is a
+ * CEILING, not a grant: at first seeding each raw source is assessed -
+ * a block of raw samples is measured with the SP 800-90B most-common-
+ * value estimate (est90b.h) and the effective rate becomes
+ *     min(ceiling, measured_minentropy / MRNG_EST_SAFETY_DIV).
+ * A source whose raw samples measure at ~0 bits (stuck clock, coarse
+ * timer, deterministic pattern) earns ~0 credit regardless of the
+ * table. Measurement can only lower trust, never raise it.
+ *
+ * Defaults (ceilings) are deliberately conservative:
  *   OS:      128/256  (0.5 bits per byte, 1/16 of face value)
- *   JITTER:   16/256  (1/16 bit per RAW timing sample)
+ *   JITTER:   16/256  (1/16 bit per RAW timing sample, ceiling)
+ *   SCHED:    16/256  (1/16 bit per RAW latency sample, ceiling)
  *   HWRNG:     0      - mixed, never credited
  *   ENV:       0      - mixed, never credited
  *   LOCAL:     0      - mixed, never credited unless caller overrides
  */
 #define MRNG_CREDIT_FULL 2048
+
+/* Safety divisor applied to measured min-entropy when deriving a raw
+ * source's effective credit rate. */
+#define MRNG_EST_SAFETY_DIV 4
+
+/* Raw samples collected per assessed source for the startup estimate. */
+#define MRNG_ASSESS_SAMPLES 2048
+
+/* Auto-reseed: after this many output bytes, mrng_generate() folds a
+ * fresh gather round into both chains and re-derives the output keys
+ * (opportunistic prediction resistance; use mrng_generate_strict() for
+ * guaranteed fresh-entropy backing). Configurable per context. */
+#define MRNG_RESEED_INTERVAL_DEFAULT (1024u * 1024u)
+
+/* Oversampling factor for strict mode: fresh worst-case credited bits
+ * gathered within the call must be >= 2x the bits emitted. */
+#define MRNG_STRICT_OVERSAMPLE 2
 
 /* ------------------------------------------------------------------ */
 /* Health test state (SP 800-90B section 4.4, per source)             */
@@ -151,12 +192,17 @@ typedef struct {
 
 typedef struct {
     const char  *name;
-    uint32_t     credit_per_byte_x256; /* fixed-point credit rate         */
+    uint32_t     credit_per_byte_x256; /* effective rate (post-assessment)*/
+    uint32_t     credit_ceiling_x256;  /* static ceiling for raw sources  */
+    uint32_t     measured_H_x256;      /* startup estimate, bits/sample   */
     uint64_t     bytes_contributed;
     uint64_t     credited_bits_x256;   /* accumulated credit, fixed-point */
+    uint64_t     epoch_credited_x256;  /* fresh credit in current strict
+                                          epoch (see generate_strict)     */
     mrng_health  health;
     int          present;              /* collector available at runtime  */
     int          enabled;
+    int          assess;               /* raw source: measure before trust */
 } mrng_source;
 
 /* ------------------------------------------------------------------ */
@@ -173,10 +219,14 @@ typedef struct {
     uint8_t      key_b2[MRNG_STATE_SIZE];   /* chain B output/ratchet */
     uint64_t     mix_counter;
     uint64_t     out_counter;
+    uint64_t     bytes_since_reseed;
+    uint64_t     reseed_interval;         /* bytes; 0 disables auto-reseed */
     mrng_source  sources[MRNG_MAX_SOURCES];
     int          n_sources;
     int          seeded;                  /* threshold met (incl. falsifier) */
     int          selftest_ok;
+    int          assessed;                /* startup estimates done          */
+    int          hypervisor;              /* CPUID says we run virtualized   */
 } mrng_ctx;
 
 /* ------------------------------------------------------------------ */
@@ -198,7 +248,9 @@ void mrng_mix_local(mrng_ctx *ctx, const void *data, size_t len);
 
 /* Override the credit rate for a source (fixed-point x256 per byte).
  * Use to (a) credit LOCAL material you can vouch for, or (b) run the
- * falsifier by zeroing a normally-credited source. */
+ * falsifier by zeroing a normally-credited source. Sets both the
+ * effective rate and the ceiling: a startup assessment may still lower
+ * the effective rate below this, never raise it above it. */
 void mrng_set_credit(mrng_ctx *ctx, mrng_source_id id, uint32_t credit_x256);
 
 /* Enable/disable a source's collector entirely. Disabled sources are
@@ -220,8 +272,32 @@ int mrng_gather(mrng_ctx *ctx);
 int mrng_seed(mrng_ctx *ctx, int max_rounds);
 
 /* Generate output. Fails (nonzero) unless seeded. Applies the forward
- * ratchet after every call. */
+ * ratchet after every call, and folds a fresh gather round into both
+ * chains every reseed_interval output bytes (auto-reseed). */
 int mrng_generate(mrng_ctx *ctx, void *out, size_t len);
+
+/* STRICT (entropy-bounded) generate: true-RNG semantics. Gathers until
+ * the fresh worst-case credited entropy accumulated WITHIN THIS CALL is
+ * >= MRNG_STRICT_OVERSAMPLE x the requested bits - fresh credit counted
+ * with the single largest fresh contributor zeroed, same falsifier as
+ * seeding - then emits through the combiner and reseeds both chains.
+ * Output is therefore never a pure DRBG expansion: every strict byte is
+ * backed >= 2:1 by newly harvested, health-tested, measured entropy.
+ * Slow by design. Returns 0 on success, -1 if unseeded/selftest failed,
+ * -3 if the fresh-entropy condition cannot be met in max_rounds. */
+int mrng_generate_strict(mrng_ctx *ctx, void *out, size_t len,
+                         int max_rounds);
+
+/* Set the auto-reseed interval in output bytes (0 disables). */
+void mrng_set_reseed_interval(mrng_ctx *ctx, uint64_t bytes);
+
+/* Collect up to len RAW bytes from one source's collector, bypassing
+ * the pool entirely: no mixing, no credit, no health tests. Exposed so
+ * raw noise can be exported for independent offline entropy assessment
+ * (e.g. NIST SP 800-90B ea_non_iid). Returns bytes written; 0 for
+ * MRNG_SRC_LOCAL or unavailable collectors. */
+size_t mrng_collect_raw(mrng_ctx *ctx, mrng_source_id id,
+                        uint8_t *buf, size_t len);
 
 /* Total credited entropy (bits, rounded down), and the same figure with
  * the highest-credited source zeroed - the falsifier metric. */

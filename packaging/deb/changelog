@@ -1,3 +1,28 @@
+mrng (1.3.0) unstable; urgency=medium
+
+  * Entropy claims are measured, not assumed: raw timing sources are
+    assessed at first seeding with an SP 800-90B most-common-value
+    min-entropy estimate (est90b.c); the static credit table is now a
+    ceiling and the effective rate is min(ceiling, measured/4).
+  * New credited noise source "sched": timer/scheduler wakeup-latency
+    noise, a different physical mechanism from the CPU-work jitter loop.
+  * Raw-sample export (--raw SRC, mrng_collect_raw) for independent
+    offline assessment with NIST SP 800-90B tools.
+  * Auto-reseed: generate() folds a fresh gather into both chains every
+    reseed-interval bytes (default 1 MiB), keys chained so a reseed can
+    never weaken them.
+  * Strict entropy-bounded mode (--strict, mrng_generate_strict):
+    output backed >= 2:1 by fresh worst-case credited entropy harvested
+    within the call - true-RNG output semantics.
+  * Jitter burn-in discard; hypervisor detection surfaced in the report.
+  * Interleave falsifier control in make validate: structure hidden
+    from the battery by bit-interleaving must be recovered bit-exactly
+    by strided sampling - passing tests certifies nothing.
+  * New tests T19-T22 (estimator falsifiers, assessment gating, strict
+    refusal, auto-reseed).
+
+ -- Michael A. Doran Jr. <CHANGE-ME@pinnaclequantum.example>  Tue, 07 Jul 2026 12:00:00 +0300
+
 mrng (1.2.0) unstable; urgency=medium
 
   * Dual-primitive doctrine: no single hash family is trusted. Every pool
