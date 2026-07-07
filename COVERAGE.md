@@ -1,7 +1,7 @@
 # MRNG code coverage
 
 Run: `make coverage` (tests/run_coverage.sh). Coverage build is -O0 --coverage;
-the run comprises the unit suite (T1-T18), CLI exercises of every flag and
+the run comprises the unit suite (T1-T22), CLI exercises of every flag and
 exit path, and LD_PRELOAD fault injection (tests/cov_shim.c) for OS-failure
 branches: getrandom() failure -> /dev/urandom fallback, /dev/urandom failure
 -> OS source contributes zero, CLOCK_MONOTONIC_RAW failure -> CLOCK_MONOTONIC
@@ -11,11 +11,12 @@ fallback.
 
 | file        | lines            | branches         |
 |-------------|------------------|------------------|
-| mrng.c      | 97.66% of 299    | 94.37% of 142    |
+| mrng.c      | 96.71% of 425    | 97.20% of 214    |
 | sha256.c    | 97.37% of 114    | 100.00% of 36    |
 | blake2s.c   | 93.86% of 114    | 100.00% of 44    |
-| main.c      | 90.74% of 54     | 100.00% of 40    |
-| test_mrng.c | 98.16% of 217    | 100.00% of 114   |
+| main.c      | 94.68% of 94     | 100.00% of 76    |
+| est90b.c    | 96.72% of 61     | 100.00% of 36    |
+| test_mrng.c | 96.30% of 270    | 100.00% of 152   |
 
 ## Residual uncovered lines - itemized, with rationale
 

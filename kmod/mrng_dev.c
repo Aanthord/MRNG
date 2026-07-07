@@ -646,4 +646,4 @@ module_exit(mrng_exit_module);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("Michael A. Doran Jr. / Pinnacle Quantum Group, Inc.");
 MODULE_DESCRIPTION("MRNG: multi-source RNG with zero-trust entropy credit");
-MODULE_VERSION("1.2.0");
+MODULE_VERSION("1.3.0");

@@ -1,5 +1,5 @@
 Package: mrng
-Version: 1.2.0-1
+Version: 1.3.0-1
 Section: utils
 Priority: optional
 Architecture: amd64
@@ -24,4 +24,4 @@ Description: multi-source zero-trust random number generator
  serial d-dimensional equidistribution, lagged pairs, birthday spacings,
  GF(2) rank, multi-scale correlation dimension, with built-in RANDU and
  counter falsifier controls) and the /dev/mrng kernel module sources
- (DKMS-ready) under /usr/src/mrng-1.2.0.
+ (DKMS-ready) under /usr/src/mrng-1.3.0.

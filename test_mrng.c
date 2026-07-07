@@ -12,6 +12,7 @@
 #include "mrng.h"
 #include "sha256.h"
 #include "blake2s.h"
+#include "est90b.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,9 +51,10 @@ static void t3_single_source_cannot_seed(void)
     mrng_ctx ctx;
     int rc;
     mrng_init(&ctx);
-    /* Leave OS credited; zero jitter's credit so OS is the only credited
-     * source in the pool. */
+    /* Leave OS credited; zero the other credited sources so OS is the
+     * only credited source in the pool. */
     mrng_set_credit(&ctx, MRNG_SRC_JITTER, 0);
+    mrng_set_credit(&ctx, MRNG_SRC_SCHED, 0);
     rc = mrng_seed(&ctx, 200); /* plenty of rounds; must still fail */
     CHECK(rc != 0 && !mrng_credit_survives_worst_source(&ctx),
           "T3 FALSIFIER: one credited source can NEVER satisfy seeding");
@@ -327,6 +329,7 @@ static void t15_no_collectors(void)
     mrng_set_enabled(&ctx, MRNG_SRC_JITTER, 0);
     mrng_set_enabled(&ctx, MRNG_SRC_HWRNG, 0);
     mrng_set_enabled(&ctx, MRNG_SRC_ENV, 0);
+    mrng_set_enabled(&ctx, MRNG_SRC_SCHED, 0);
     CHECK(mrng_seed(&ctx, 10) == -2,
           "T15 seed fails fast with no live collectors");
     mrng_destroy(&ctx);
@@ -425,6 +428,115 @@ static void t18_xor_combiner(void)
     mrng_destroy(&ctx);
 }
 
+/* T19: the entropy estimator is a working falsifier - deterministic
+ * streams measure at (near) zero, uniform streams measure high. If the
+ * estimator ever "certifies" a dead source, credit derivation is
+ * broken at the root. */
+static void t19_estimator(void)
+{
+    static uint8_t buf[8192];
+    size_t i;
+    uint32_t h;
+
+    memset(buf, 0x42, sizeof(buf));
+    CHECK(mrng_est_minentropy_x256(buf, sizeof(buf)) == 0,
+          "T19 estimator: constant stream measures 0 bits");
+
+    for (i = 0; i < sizeof(buf); i++)
+        buf[i] = (uint8_t)i;
+    CHECK(mrng_est_minentropy_x256(buf, sizeof(buf)) == 0,
+          "T19 estimator: counter/ramp measures 0 bits");
+
+    for (i = 0; i < sizeof(buf); i++)
+        buf[i] = (i & 1) ? 0x55 : 0xAA;
+    CHECK(mrng_est_minentropy_x256(buf, sizeof(buf)) == 0,
+          "T19 estimator: period-2 alternator measures 0 bits");
+
+    {
+        uint32_t x = 0x2545f491u;
+        for (i = 0; i < sizeof(buf); i++) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            buf[i] = (uint8_t)(x >> 24);
+        }
+    }
+    h = mrng_est_minentropy_x256(buf, sizeof(buf));
+    CHECK(h > 4 * 256,
+          "T19 estimator: uniform-looking stream measures > 4 b/sample");
+
+    CHECK(mrng_est_minentropy_x256(buf, MRNG_EST_MIN_SAMPLES - 1) == 0,
+          "T19 estimator: too few samples yields zero (no free credit)");
+}
+
+/* T20: measurement gates credit. After seeding, the raw sources carry a
+ * measured estimate, and their effective rate never exceeds the static
+ * ceiling - the table is a cap, not a grant. */
+static void t20_assessment_gates_credit(void)
+{
+    mrng_ctx ctx;
+    mrng_init(&ctx);
+    if (mrng_seed(&ctx, 200) != 0) {
+        CHECK(0, "T20 (seed failed; cannot check assessment)");
+        return;
+    }
+    CHECK(ctx.assessed,
+          "T20 raw sources are assessed before seeding completes");
+    CHECK(ctx.sources[MRNG_SRC_JITTER].credit_per_byte_x256 <=
+              ctx.sources[MRNG_SRC_JITTER].credit_ceiling_x256 &&
+          ctx.sources[MRNG_SRC_SCHED].credit_per_byte_x256 <=
+              ctx.sources[MRNG_SRC_SCHED].credit_ceiling_x256,
+          "T20 effective rate never exceeds the static ceiling");
+    CHECK(ctx.sources[MRNG_SRC_JITTER].measured_H_x256 > 0,
+          "T20 live jitter source carries a nonzero measured estimate");
+    mrng_destroy(&ctx);
+}
+
+/* T21: STRICT-MODE FALSIFIER. Entropy-bounded output must refuse when
+ * the fresh harvest cannot survive the worst-source rule, exactly like
+ * seeding - and succeed when it can. */
+static void t21_strict_mode(void)
+{
+    mrng_ctx ctx;
+    uint8_t out[8];
+    mrng_init(&ctx);
+    if (mrng_seed(&ctx, 200) != 0) {
+        CHECK(0, "T21 (seed failed; cannot run strict falsifier)");
+        return;
+    }
+    CHECK(mrng_generate_strict(&ctx, out, sizeof(out), 512) == 0,
+          "T21 strict generate succeeds with live credited sources");
+
+    /* Now make OS the only credited source: fresh worst-case credit is
+     * structurally zero, so strict output must refuse forever. */
+    mrng_set_credit(&ctx, MRNG_SRC_JITTER, 0);
+    mrng_set_credit(&ctx, MRNG_SRC_SCHED, 0);
+    CHECK(mrng_generate_strict(&ctx, out, sizeof(out), 16) == -3,
+          "T21 FALSIFIER: strict refuses when fresh entropy cannot "
+          "survive the worst source");
+    mrng_destroy(&ctx);
+}
+
+/* T22: auto-reseed. Once the output interval is crossed, generate folds
+ * a fresh gather into the pools (mix counter advances) instead of
+ * running as a pure deterministic expander. */
+static void t22_auto_reseed(void)
+{
+    mrng_ctx ctx;
+    uint8_t out[64];
+    uint64_t mixes;
+    mrng_init(&ctx);
+    if (mrng_seed(&ctx, 200) != 0) {
+        CHECK(0, "T22 (seed failed; cannot check auto-reseed)");
+        return;
+    }
+    mrng_set_reseed_interval(&ctx, 16);
+    mrng_generate(&ctx, out, sizeof(out));  /* crosses the interval */
+    mixes = ctx.mix_counter;
+    mrng_generate(&ctx, out, sizeof(out));  /* must gather + fold first */
+    CHECK(ctx.mix_counter > mixes,
+          "T22 auto-reseed gathers fresh entropy past the interval");
+    mrng_destroy(&ctx);
+}
+
 int main(void)
 {
     printf("MRNG test suite\n===============\n");
@@ -446,6 +558,10 @@ int main(void)
     t16_report();
     t17_seed_idempotent();
     t18_xor_combiner();
+    t19_estimator();
+    t20_assessment_gates_credit();
+    t21_strict_mode();
+    t22_auto_reseed();
     printf("===============\n%s (%d failure%s)\n",
            failures ? "FAILED" : "ALL TESTS PASSED",
            failures, failures == 1 ? "" : "s");

@@ -5,8 +5,16 @@ Same doctrine as the userspace library, in-kernel: `read()` generates
 single most-credited source), `write()` is a zero-credit contributory local
 mix open to everyone (it structurally cannot hurt), and
 `ioctl(MRNG_IOC_STATUS)` exposes the credit ledger including the
-survives-worst-source fact. The SHA-256/HMAC extractor is the same
-translation unit as userspace, bit-for-bit.
+survives-worst-source fact. The extraction cores (sha256.c,
+blake2s.c) are the same translation units as userspace, bit-for-bit,
+including the dual-chain XOR combiner.
+
+Feature parity note: the 1.3.0 userspace additions (measured entropy
+assessment via est90b, the "sched" sleep-latency source, raw export,
+strict entropy-bounded reads) are NOT yet ported in-kernel; the module
+implements the 1.2.0 construction (dual-chain combiner, raw jitter
+samples, worst-source-hostile seeding). Port planned; the userspace
+library remains the reference implementation.
 
 In-kernel source mapping: the "os" source is the kernel CRNG
 (`get_random_bytes`), jitter uses `ktime_get_ns` variance over churn, the
@@ -20,11 +28,11 @@ credit, and environmental trace is jiffies/ktime/pid/stack.
 
 Or via DKMS (survives kernel upgrades):
 
-    sudo cp -r . /usr/src/mrng-1.2.0            # deb/rpm packages do this
-    sudo cp ../sha256.c ../sha256.h ../blake2s.c ../blake2s.h /usr/src/mrng-1.2.0/
-    sudo dkms add -m mrng -v 1.2.0
-    sudo dkms build -m mrng -v 1.2.0
-    sudo dkms install -m mrng -v 1.2.0
+    sudo cp -r . /usr/src/mrng-1.3.0            # deb/rpm packages do this
+    sudo cp ../sha256.c ../sha256.h ../blake2s.c ../blake2s.h /usr/src/mrng-1.3.0/
+    sudo dkms add -m mrng -v 1.3.0
+    sudo dkms build -m mrng -v 1.3.0
+    sudo dkms install -m mrng -v 1.3.0
     sudo modprobe mrng
 
 ## Use

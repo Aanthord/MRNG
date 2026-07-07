@@ -4,14 +4,14 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -std=c11 -mrdrnd -mrdseed
 LDFLAGS ?=
-VERSION  = 1.2.0
+VERSION  = 1.3.0
 PREFIX  ?= /usr
 DESTDIR ?=
 
 # On non-x86 targets, drop the RDRAND/RDSEED flags:
 #   make CFLAGS="-O2 -Wall -Wextra -std=c11"
 
-OBJS = sha256.o blake2s.o mrng.o
+OBJS = sha256.o blake2s.o est90b.o mrng.o
 
 all: mrng mrng-udtest mrng_test libmrng.a
 
@@ -27,7 +27,7 @@ mrng_test: $(OBJS) test_mrng.o
 libmrng.a: $(OBJS)
 	ar rcs $@ $^
 
-%.o: %.c mrng.h sha256.h blake2s.h
+%.o: %.c mrng.h sha256.h blake2s.h est90b.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 test: mrng_test
@@ -37,17 +37,27 @@ check: test
 
 # Validation pipeline, structure-first:
 #   1. udtest falsifier controls (the battery must fail RANDU + counter)
-#   2. udtest on live MRNG output (upper-dimensional / joint distribution)
-#   3. marginal suites where installed (ent, dieharder)
-validate: mrng mrng-udtest
-	@echo "== [1/3] battery falsifier controls (must FAIL) =="
+#   2. interleave control: structure HIDDEN from the battery (combined
+#      stream passes) is RECOVERED by strided sampling (extraction fails)
+#      - the permanent proof that a passing battery certifies nothing
+#   3. udtest on live MRNG output (upper-dimensional / joint distribution)
+#   4. marginal suites where installed (ent, dieharder)
+validate: mrng mrng-udtest interleave_control
+	@echo "== [1/4] battery falsifier controls (must FAIL) =="
 	-./mrng-udtest --gen randu -n 8388608
 	-./mrng-udtest --gen counter -n 8388608
-	@echo "== [2/3] upper-dimensional analysis of MRNG output =="
+	@echo "== [2/4] interleave control: combined stream (structure hidden; expect PASS)"
+	-./interleave_control combined | ./mrng-udtest
+	@echo "== [2/4] interleave control: stride-5 extraction of the SAME stream (must FAIL)"
+	-./interleave_control extracted | ./mrng-udtest
+	@echo "== [3/4] upper-dimensional analysis of MRNG output =="
 	./mrng -r -n 8388608 | ./mrng-udtest
-	@echo "== [3/3] marginal suites (if installed) =="
+	@echo "== [4/4] marginal suites (if installed) =="
 	-command -v ent >/dev/null && ./mrng -r -n 8388608 | ent || echo "ent not installed, skipping"
 	-command -v dieharder >/dev/null && ./mrng -r -n 268435456 | dieharder -a -g 200 || echo "dieharder not installed, skipping"
+
+interleave_control: tests/interleave_control.c
+	$(CC) $(CFLAGS) -o $@ $<
 
 coverage:
 	./tests/run_coverage.sh
@@ -72,6 +82,6 @@ install: mrng mrng-udtest libmrng.a
 	install -D -m644 kmod/99-mrng.rules $(DESTDIR)/lib/udev/rules.d/99-mrng.rules
 
 clean:
-	rm -f mrng mrng-udtest mrng_test libmrng.a *.o *.gcno *.gcda *.gcov cov_shim.so
+	rm -f mrng mrng-udtest mrng_test interleave_control libmrng.a *.o *.gcno *.gcda *.gcov cov_shim.so
 
 .PHONY: all test check validate coverage install clean
