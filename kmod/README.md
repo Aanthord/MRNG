@@ -20,11 +20,11 @@ credit, and environmental trace is jiffies/ktime/pid/stack.
 
 Or via DKMS (survives kernel upgrades):
 
-    sudo cp -r . /usr/src/mrng-1.1.0            # deb/rpm packages do this
-    sudo cp ../sha256.c ../sha256.h /usr/src/mrng-1.1.0/
-    sudo dkms add -m mrng -v 1.1.0
-    sudo dkms build -m mrng -v 1.1.0
-    sudo dkms install -m mrng -v 1.1.0
+    sudo cp -r . /usr/src/mrng-1.2.0            # deb/rpm packages do this
+    sudo cp ../sha256.c ../sha256.h ../blake2s.c ../blake2s.h /usr/src/mrng-1.2.0/
+    sudo dkms add -m mrng -v 1.2.0
+    sudo dkms build -m mrng -v 1.2.0
+    sudo dkms install -m mrng -v 1.2.0
     sudo modprobe mrng
 
 ## Use

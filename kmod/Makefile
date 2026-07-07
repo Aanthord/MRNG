@@ -2,14 +2,15 @@
 # SPDX-License-Identifier: MIT
 #
 # In-repo build:   make            (needs target kernel headers installed)
-# DKMS build:      handled by dkms.conf (sha256.[ch] are copied alongside)
+# DKMS build:      handled by dkms.conf (sha256.[ch] and blake2s.[ch] are
+#                  copied alongside)
 
 ifneq ($(KERNELRELEASE),)
 
 obj-m := mrng.o
 mrng-y := mrng_dev.o
-# Resolve #include "sha256.c": parent dir in the repo tree, same dir in the
-# DKMS tree (where install places copies of sha256.c/h next to mrng_dev.c).
+# Resolve #include "sha256.c" / "blake2s.c": parent dir in the repo tree,
+# same dir in the DKMS tree (where install places copies next to mrng_dev.c).
 ccflags-y += -I$(src)/..
 
 else

@@ -4,14 +4,14 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -std=c11 -mrdrnd -mrdseed
 LDFLAGS ?=
-VERSION  = 1.1.0
+VERSION  = 1.2.0
 PREFIX  ?= /usr
 DESTDIR ?=
 
 # On non-x86 targets, drop the RDRAND/RDSEED flags:
 #   make CFLAGS="-O2 -Wall -Wextra -std=c11"
 
-OBJS = sha256.o mrng.o
+OBJS = sha256.o blake2s.o mrng.o
 
 all: mrng mrng-udtest mrng_test libmrng.a
 
@@ -27,7 +27,7 @@ mrng_test: $(OBJS) test_mrng.o
 libmrng.a: $(OBJS)
 	ar rcs $@ $^
 
-%.o: %.c mrng.h sha256.h
+%.o: %.c mrng.h sha256.h blake2s.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 test: mrng_test
@@ -58,6 +58,7 @@ install: mrng mrng-udtest libmrng.a
 	install -D -m644 libmrng.a       $(DESTDIR)$(PREFIX)/lib/libmrng.a
 	install -D -m644 mrng.h          $(DESTDIR)$(PREFIX)/include/mrng/mrng.h
 	install -D -m644 sha256.h        $(DESTDIR)$(PREFIX)/include/mrng/sha256.h
+	install -D -m644 blake2s.h       $(DESTDIR)$(PREFIX)/include/mrng/blake2s.h
 	install -D -m644 README.md       $(DESTDIR)$(PREFIX)/share/doc/mrng/README.md
 	install -D -m644 LICENSE         $(DESTDIR)$(PREFIX)/share/doc/mrng/LICENSE
 	install -D -m644 kmod/mrng_dev.c $(DESTDIR)$(PREFIX)/src/mrng-$(VERSION)/mrng_dev.c
@@ -65,7 +66,9 @@ install: mrng mrng-udtest libmrng.a
 	install -D -m644 kmod/dkms.conf  $(DESTDIR)$(PREFIX)/src/mrng-$(VERSION)/dkms.conf
 	install -D -m644 kmod/README.md  $(DESTDIR)$(PREFIX)/src/mrng-$(VERSION)/README.md
 	install -D -m644 sha256.c        $(DESTDIR)$(PREFIX)/src/mrng-$(VERSION)/sha256.c
+	install -D -m644 blake2s.c       $(DESTDIR)$(PREFIX)/src/mrng-$(VERSION)/blake2s.c
 	install -D -m644 sha256.h        $(DESTDIR)$(PREFIX)/src/mrng-$(VERSION)/sha256.h
+	install -D -m644 blake2s.h       $(DESTDIR)$(PREFIX)/src/mrng-$(VERSION)/blake2s.h
 	install -D -m644 kmod/99-mrng.rules $(DESTDIR)/lib/udev/rules.d/99-mrng.rules
 
 clean:

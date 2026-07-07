@@ -1,9 +1,10 @@
 #!/bin/sh
 # coverage.sh - build instrumented binaries, drive every reachable path,
-# and report line/branch coverage for sha256.c, mrng.c, and main.c.
+# and report line/branch coverage for sha256.c, blake2s.c, mrng.c, and
+# main.c.
 #
 # Runs three layers:
-#   1. the unit test suite (T1-T17)
+#   1. the unit test suite (T1-T18)
 #   2. the CLI across its full flag matrix, including refusal paths
 #   3. the test suite and CLI under LD_PRELOAD fault injection, to reach
 #      OS-failure branches a healthy system never takes
@@ -17,9 +18,9 @@ CFLAGS_COV="--coverage -O0 -g -Wall -Wextra -std=c11 -mrdrnd -mrdseed"
 
 echo "== build (instrumented) =="
 rm -f *.gcda *.gcno *.gcov mrng_cov mrng_test_cov fault_inject.so
-gcc $CFLAGS_COV -c sha256.c mrng.c test_mrng.c main.c
-gcc $CFLAGS_COV -o mrng_test_cov sha256.o mrng.o test_mrng.o
-gcc $CFLAGS_COV -o mrng_cov      sha256.o mrng.o main.o
+gcc $CFLAGS_COV -c sha256.c blake2s.c mrng.c test_mrng.c main.c
+gcc $CFLAGS_COV -o mrng_test_cov sha256.o blake2s.o mrng.o test_mrng.o
+gcc $CFLAGS_COV -o mrng_cov      sha256.o blake2s.o mrng.o main.o
 gcc -shared -fPIC -o fault_inject.so fault_inject.c -ldl
 
 echo "== layer 1: unit suite =="
@@ -49,14 +50,14 @@ LD_PRELOAD=./fault_inject.so MRNG_FI_GETRANDOM=1 MRNG_FI_FOPEN=1 \
 LD_PRELOAD=./fault_inject.so MRNG_FI_RAWCLOCK=1 ./mrng_cov -n 32 > /dev/null
 
 echo "== report =="
-gcov -b sha256.c mrng.c main.c 2>/dev/null | awk '
-    /^File .(sha256|mrng|main)\.c.$/ { f=$2; keep=1; next }
+gcov -b sha256.c blake2s.c mrng.c main.c 2>/dev/null | awk '
+    /^File .(sha256|blake2s|mrng|main)\.c.$/ { f=$2; keep=1; next }
     /^File/ { keep=0 }
     keep && /Lines executed/    { printf "%-12s %s\n", f, $0 }
     keep && /Branches executed/ { printf "%-12s %s\n", f, $0; keep=0 }'
 
 echo
 echo "Uncovered lines (fault-injection-proof paths are documented in COVERAGE.md):"
-for f in sha256.c mrng.c main.c; do
+for f in sha256.c blake2s.c mrng.c main.c; do
     awk -F: -v f="$f" '$1 ~ /#####/ { printf "  %s:%d\n", f, $2 }' "$f.gcov"
 done

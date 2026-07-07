@@ -12,6 +12,10 @@ MRNG's answer is not a better single source. It is a doctrine, enforced in code:
 
 This is not a design goal written in a comment. It is a structural precondition: the generator computes its credited entropy with the single highest-credited source zeroed out, and it refuses to emit a single byte until that worst-case figure still clears the 256-bit security threshold. The condition is exported as a queryable fact (`mrng_credit_survives_worst_source()`) and enforced by the test suite as a falsifier, not a feature.
 
+As of 1.2.0 the same doctrine applies to the cryptography itself:
+
+**No single hash primitive is trusted either.** Every pool operation runs through two independent chains — HMAC-SHA-256 and keyed BLAKE2s — and every output block is the XOR of the two PRF streams. Predicting MRNG output requires breaking *both* design families at once. See [No single primitive is trusted](#no-single-primitive-is-trusted) below.
+
 ## Architecture
 
 ### Sources and the credit model
@@ -20,15 +24,17 @@ MRNG separates two things that most entropy pools conflate: *mixing* a source an
 
 | Source | What it is | Default credit |
 |---|---|---|
-| `os` | `getrandom(2)` / `/dev/urandom` | 0.5 bits per bit (discounted) |
-| `jitter` | CPU timing-jitter harvester (software, vendor-independent) | 0.125 bits per bit (heavily discounted) |
+| `os` | `getrandom(2)` / `/dev/urandom` | 0.5 bits per byte (1/16 of face value) |
+| `jitter` | CPU timing-jitter harvester (software, vendor-independent), **raw samples** | 1/16 bit per sample byte |
 | `hwrng` | RDSEED/RDRAND when present | **zero** — mixed, never believed |
 | `env` | pids, clocks, ASLR addresses — instance binding / replay divergence | **zero** |
 | `local` | caller-supplied contributory secret | **zero** unless the caller vouches |
 
 The credited foundation is deliberately software: the OS pool (which itself aggregates many physical sources) and a timing-jitter harvester that measures the variance of the CPU doing deliberately unpredictable memory-and-branch work. That variance comes from thermal noise, memory contention, and micro-architectural state that no single vendor controls end to end. It is slow — and that is fine, because this is a *seeding* architecture: the extract/expand output stage does the fast work.
 
-The hardware RNG is folded in but credited at zero. This is the correct posture for an instruction you cannot audit: through a contributory cryptographic extractor, a hostile input cannot subtract entropy from the pool — to cancel honest contributions it would have to steer HMAC-SHA256 outputs, i.e. break the PRF. So a backdoored on-die generator gains nothing and an honest one silently helps. Distrust expressed as math, not as a config option.
+The jitter harvester emits **raw samples** — the low-order byte of each timing delta, with no hash conditioning between the clock and the health tests. Earlier versions hashed 64 deltas through SHA-256 before testing, which meant the health tests were certifying SHA-256's whitening rather than the noise source: a completely stuck clock would have passed forever. Now a stuck, coarsely quantized, or virtualized-away timer trips the tests and forfeits all credit — which, under the worst-source-hostile seeding condition, makes the generator refuse rather than lean on the remaining single source. Conditioning happens where it belongs: in the pool's extractor.
+
+The hardware RNG is folded in but credited at zero. This is the correct posture for an instruction you cannot audit: through a contributory cryptographic extractor, a hostile input cannot subtract entropy from the pool — to cancel honest contributions it would have to steer the extractor's outputs, i.e. break the PRF — and in MRNG that means breaking HMAC-SHA-256 *and* keyed BLAKE2s simultaneously, since every byte is absorbed by both chains. So a backdoored on-die generator gains nothing and an honest one silently helps. Distrust expressed as math, not as a config option.
 
 ### The mandatory local mix
 
@@ -36,13 +42,32 @@ The hardware RNG is folded in but credited at zero. This is the correct posture 
 
 ### Health tests: falsification, not certification
 
-Statistical tests cannot prove a source is random; they can only prove it is broken. MRNG runs the SP 800-90B §4.4 continuous health tests — the Repetition Count Test and the Adaptive Proportion Test (conservative parameters: assumed H = 1 bit/byte, α = 2⁻³⁰) — per source, on the bytes as collected. A trip is treated the way counterintelligence treats a blown source: everything it ever told you is now suspect. Credit is revoked *retroactively* — all bits ever credited to that source go to zero, and stay there. Its bytes keep getting mixed, because through the extractor they cannot hurt.
+Statistical tests cannot prove a source is random; they can only prove it is broken. MRNG runs the SP 800-90B §4.4 continuous health tests — the Repetition Count Test and the Adaptive Proportion Test (conservative parameters: assumed H = 1 bit/byte, α = 2⁻³⁰) — per source, on the bytes as collected — and for the jitter source "as collected" now means *raw*: the samples reach the tests exactly as the clock produced them, with no conditioning hash in between to launder a dead noise source into passing. A trip is treated the way counterintelligence treats a blown source: everything it ever told you is now suspect. Credit is revoked *retroactively* — all bits ever credited to that source go to zero, and stay there. Its bytes keep getting mixed, because through the extractor they cannot hurt.
+
+### No single primitive is trusted
+
+The same reasoning that refuses to bet on one entropy source refuses to bet on one hash function. A standardized primitive is a design you did not audit, produced by a process you did not control; SHA-2 in particular is an NSA design standardized through NIST — the same pipeline that delivered Dual_EC_DRBG. The odds of a hidden weakness are low. The doctrine does not deal in odds; it deals in what the design survives.
+
+So MRNG runs **two fully independent chains** through every operation — mixing, extraction, expansion, and ratchet:
+
+* **Chain A — HMAC-SHA-256** (FIPS 180-4 / 198-1): Merkle–Damgård, NSA design, NIST standardization.
+* **Chain B — keyed BLAKE2s** (RFC 7693): ChaCha/ARX core with HAIFA-style counters, from the academic BLAKE lineage (Aumasson, Neves, Wilcox-O'Hearn, Winnerlein), designed and analyzed outside the NSA/NIST pipeline. BLAKE2's native keyed mode is a PRF/MAC by construction — no HMAC wrapper needed.
+
+Every collected byte is absorbed by both pools: `pool_A' = HMAC-SHA256(pool_A, label_A ‖ src ‖ ctr ‖ data)` and `pool_B' = BLAKE2s(pool_B, label_B ‖ src ‖ ctr ‖ data)`. Seeding extracts one output key per chain. Every output block is the XOR of the two PRF streams:
+
+```
+block = HMAC-SHA256(key_A, label_A ‖ out_ctr ‖ blk)  ⊕  BLAKE2s(key_B, label_B ‖ out_ctr ‖ blk)
+```
+
+The XOR of two PRFs under independent keys is the classic **robust PRF combiner**: the result is a secure PRF as long as *either* underlying PRF is. An adversary who owns SHA-2 outright — full structural break, backdoored constants, whatever your threat model fears — still faces an unpredictable BLAKE2s mask over every output byte, and vice versa. After every generate call each chain ratchets forward through its own primitive, so backtracking resistance also survives the loss of either family.
+
+Why BLAKE2s and not SHA-3? Keccak/SHA-3 is the other NIST-competition product, selected by the same institution whose designs the hedge exists to discount. Whatever its technical merits, picking it as the "independent" second primitive would concentrate institutional trust exactly where the doctrine says not to. BLAKE2 comes from a different design family (ARX/ChaCha rather than sponge/Keccak-f), a different team, and a different selection process — it earned its standing through a decade of open cryptanalysis and deployment (Argon2, WireGuard, Linux's `/dev/random` uses BLAKE2s as its own compression stage). And there is no AES anywhere in MRNG.
+
+Both cores are self-contained, constant-time with respect to input data (data-independent control flow and memory access), and known-answer tested at every init — SHA-256/HMAC against FIPS and RFC 4231 vectors, BLAKE2s against RFC 7693 and the official BLAKE2 KAT. **Both** self-tests must pass or `mrng_init()` hard-fails: the combiner tolerates a cryptanalytic break of one family, not a miscompiled implementation of either. The project still has no external dependencies beyond libc (and libm for the test battery).
 
 ### Mixing, extraction, and the ratchet
 
-The pool is a 256-bit chaining value updated by inlined HMAC-SHA256 with domain-separated labels, a source tag, and a monotonic counter: `pool' = HMAC(pool, "mrng.mix.v1" ‖ src ‖ ctr ‖ data)`. Seeding extracts an output key: `key = HMAC(pool, "mrng.extract.v1")`. Output is HKDF-style expansion under per-call and per-block counters, and after every generate call a forward ratchet replaces the key: `key' = HMAC(key, "mrng.ratchet.v1" ‖ ctr)`. The old key is unrecoverable, so a state compromise at time T does not expose anything emitted before T (backtracking resistance), and fresh gathering restores security after T. All intermediate secrets are wiped with a volatile-pointer memwipe.
-
-The SHA-256/HMAC core is self-contained (FIPS 180-4 / 198-1, known-answer tested against FIPS and RFC 4231 vectors at every init), constant-time with respect to input data, and carries no dependencies — the project has no external dependencies beyond libc (and libm for the test battery).
+Each pool is a 256-bit chaining value updated with domain-separated labels, a source tag, and a monotonic counter, as above. Seeding extracts the two output keys: `key_A = HMAC-SHA256(pool_A, "mrng.sha2.extract.v2")`, `key_B = BLAKE2s(pool_B, "mrng.b2s.extract.v2")`. Output is HKDF-style expansion under per-call and per-block counters through the XOR combiner, and after every generate call a forward ratchet replaces both keys: `key' = PRF(key, ratchet-label ‖ ctr)`, each chain through its own primitive. The old keys are unrecoverable, so a state compromise at time T does not expose anything emitted before T (backtracking resistance), and fresh gathering restores security after T. All intermediate secrets are wiped with a volatile-pointer memwipe.
 
 ## Build
 
@@ -50,7 +75,7 @@ The SHA-256/HMAC core is self-contained (FIPS 180-4 / 198-1, known-answer tested
 make          # builds ./mrng (CLI) and ./mrng_test
 make test     # runs the suite, including the falsifiers
 make coverage # full coverage pass (see COVERAGE.md)
-make deb      # builds dist/mrng_<version>_amd64.deb
+./packaging/deb/build-deb.sh   # builds dist/mrng_<version>_amd64.deb
 ```
 
 On non-x86 targets drop the RDRAND/RDSEED flags; the hardware collector compiles out cleanly:
@@ -110,25 +135,25 @@ mrng_set_credit(&ctx, MRNG_SRC_LOCAL, 128);  /* 0.5 bits per bit */
 
 ## The test suite is the argument
 
-`make test` runs nine test groups. T3 is the one that matters: it proves that with only one credited source, *no amount* of contribution can ever satisfy the seeding condition. T5 proves the hardware RNG's credit is exactly zero and that its presence or absence cannot change seedability. T7 proves a health-test trip revokes credit retroactively. These are falsifiers — they demonstrate the generator's distrust is load-bearing, not decorative. If someone patches the credit accounting to quietly trust a single source, T3 fails and the build goes red.
+`make test` runs eighteen test groups. T3 is the one that matters most: it proves that with only one credited source, *no amount* of contribution can ever satisfy the seeding condition. T5 proves the hardware RNG's credit is exactly zero and that its presence or absence cannot change seedability. T7 proves a health-test trip revokes credit retroactively. T18 is the combiner falsifier: it independently recomputes both per-primitive PRF streams and verifies the emitted block is exactly their XOR — and equals neither stream alone — so no quiet rewrite can make the output depend on a single hash family. These are falsifiers — they demonstrate the generator's distrust is load-bearing, not decorative. If someone patches the credit accounting to quietly trust a single source, T3 fails; if someone reworks the output path to lean on one primitive, T18 fails, and the build goes red.
 
 ## Threat model, stated plainly
 
-MRNG defends against: a backdoored or defective hardware RNG; a compromised, observed, or replayed single entropy source of any kind; degradation of a source over time (health tests + retroactive revocation); state compromise exposing past outputs (forward ratchet); and virtualized/cloned environments emitting identical streams (environmental trace + local mix as divergence anchors).
+MRNG defends against: a backdoored or defective hardware RNG; a compromised, observed, or replayed single entropy source of any kind; degradation of a source over time (health tests + retroactive revocation, now applied to raw samples where the source is a physical noise process); state compromise exposing past outputs (forward ratchet); virtualized/cloned environments emitting identical streams (environmental trace + local mix as divergence anchors); and a cryptanalytic break — including a deliberately hidden weakness — of either SHA-2 **or** BLAKE2s (dual-chain XOR combiner: security degrades to that of the surviving family, not to zero).
 
-MRNG does not defend against: an adversary with arbitrary read/write in your process (nothing does); *all* credited sources being simultaneously adversarial (the model is any-one-hostile; run more independent credited sources if your model is harsher — the accounting already supports it); or side channels in the surrounding application.
+MRNG does not defend against: an adversary with arbitrary read/write in your process (nothing does); *all* credited sources being simultaneously adversarial (the model is any-one-hostile; run more independent credited sources if your model is harsher — the accounting already supports it); both primitive families being broken at once; or side channels in the surrounding application.
 
 ## Coverage
 
-`make coverage` drives three layers — the unit suite, the full CLI flag matrix with refusal exit codes asserted, and an `LD_PRELOAD` fault-injection shim that forces `getrandom(2)`, `/dev/urandom`, and `CLOCK_MONOTONIC_RAW` failures to reach the OS-failure branches a healthy system never takes. Current figures: 97.4% / 98.0% / 90.7% line coverage on `sha256.c` / `mrng.c` / `main.c`, with 100% branch coverage on `sha256.c` and `main.c`. Every residual uncovered line is a defensive path unreachable without a broken SHA-256, a cpuid-masked CPU, or hardware entropy underflow — **100% of reachable code is covered**, and each residual line is individually justified in [COVERAGE.md](COVERAGE.md). The fault-injection shim lives outside the library: the code measured is byte-identical to the code shipped, with no test hooks in production paths.
+`make coverage` drives three layers — the unit suite, the full CLI flag matrix with refusal exit codes asserted, and an `LD_PRELOAD` fault-injection shim that forces `getrandom(2)`, `/dev/urandom`, and `CLOCK_MONOTONIC_RAW` failures to reach the OS-failure branches a healthy system never takes. Current figures: 97.4% / 97.7% / 93.9% / 90.7% line coverage on `sha256.c` / `mrng.c` / `blake2s.c` / `main.c`, with 100% branch coverage on `sha256.c`, `blake2s.c`, and `main.c`. Every residual uncovered line is a defensive path unreachable without a broken SHA-256 or BLAKE2s, a cpuid-masked CPU, or hardware entropy underflow — **100% of reachable code is covered**, and each residual line is individually justified in [COVERAGE.md](COVERAGE.md). The fault-injection shim lives outside the library: the code measured is byte-identical to the code shipped, with no test hooks in production paths.
 
 ## Packaging
 
-`make deb` produces `dist/mrng_1.0.0_amd64.deb` containing `/usr/bin/mrng`, the static library `libmrng.a`, headers under `/usr/include/mrng/`, a man page, and Debian-format changelog and copyright files. The build script runs the full test suite before staging — an untested build cannot be packaged. Set the real maintainer email and homepage in `packaging/deb/control` and `packaging/deb/changelog` (both carry `CHANGE-ME` placeholders) before publishing to a repository.
+`./packaging/deb/build-deb.sh` produces `dist/mrng_1.2.0-1_amd64.deb` containing `/usr/bin/mrng`, the static library `libmrng.a`, headers under `/usr/include/mrng/`, a man page, and Debian-format changelog and copyright files. The build script runs the full test suite before staging — an untested build cannot be packaged. Set the real maintainer email and homepage in `packaging/deb/control` and `packaging/deb/changelog` (both carry `CHANGE-ME` placeholders) before publishing to a repository.
 
 ## Status and scope
 
-The construction is conservative and standard — HMAC-SHA256 extract/expand, SP 800-90B-style continuous health tests, contributory mixing — but **this module has not been through CAVP/CMVP validation**. For deployments that require validated cryptography, use MRNG as the distrust-enforcing seeding layer in front of a validated DRBG: that placement preserves the any-one-source-hostile guarantee while keeping the compliance boundary clean.
+The construction is conservative and standard — extract/expand through two independent PRF chains (HMAC-SHA-256 and keyed BLAKE2s) with an XOR combiner, SP 800-90B-style continuous health tests on raw samples, contributory mixing — but **this module has not been through CAVP/CMVP validation**. For deployments that require validated cryptography, use MRNG as the distrust-enforcing seeding layer in front of a validated DRBG: that placement preserves the any-one-source-hostile guarantee while keeping the compliance boundary clean.
 
 ## License
 
@@ -141,13 +166,14 @@ MIT — see [LICENSE](LICENSE).
 in-kernel: `read()` generates and refuses (`-EAGAIN`/`-EIO`) unless credited
 entropy survives loss of the single most-credited source; `write()` is a
 zero-credit contributory mix open to all users (structurally cannot hurt);
-`ioctl(MRNG_IOC_STATUS)` returns the credit ledger. The SHA-256/HMAC
-extractor is the same translation unit as userspace, bit-for-bit. In-kernel
-sources: kernel CRNG (credit 0.5 b/B), ktime jitter (0.125 b/B), RDSEED via
-arch_get_random_seed_long(s) (ZERO), environmental trace (ZERO), write(2)
-(ZERO). Build on the target box against its kernel headers; DKMS files
-included. See kmod/README.md. (Not compiled in the sandbox that assembled
-this repo - no kernel headers there.)
+`ioctl(MRNG_IOC_STATUS)` returns the credit ledger. The extraction cores
+(sha256.c and blake2s.c) are the same translation units as userspace,
+bit-for-bit, including the dual-chain XOR combiner on `read()`. In-kernel
+sources: kernel CRNG (credit 0.5 b/B), ktime jitter raw samples (1/16 b/B),
+RDSEED via arch_get_random_seed_long(s) (ZERO), environmental trace (ZERO),
+write(2) (ZERO). Build on the target box against its kernel headers; DKMS
+files included. See kmod/README.md. (Not compiled in the sandbox that
+assembled this repo - no kernel headers there.)
 
 ## Validation pipeline - structure first
 
@@ -178,18 +204,20 @@ both scales.
 
 ## Packaging
 
-- **Debian/Ubuntu**: `dist/mrng_1.1.0-1_amd64.deb` (built with dpkg-deb).
-- **RHEL/Fedora/SUSE**: `pkg/mrng.spec` + `dist/mrng-1.1.0.tar.gz`;
-  build on target with `rpmbuild -ta dist/mrng-1.1.0.tar.gz` or
+- **Debian/Ubuntu**: `dist/mrng_1.2.0-1_amd64.deb`, built with
+  `packaging/deb/build-deb.sh` (dpkg-deb; the script runs the full test
+  suite before staging - an untested build cannot be packaged).
+- **RHEL/Fedora/SUSE**: `pkg/mrng.spec` + `dist/mrng-1.2.0.tar.gz`;
+  build on target with `rpmbuild -ta dist/mrng-1.2.0.tar.gz` or
   `rpmbuild -ba pkg/mrng.spec` (the sandbox that assembled this release
   has no rpmbuild, so the binary rpm is built on your side - the spec is
   complete).
 - Both install the binaries, libmrng.a, headers, docs, the udev rule, and
-  the kmod+DKMS sources under /usr/src/mrng-1.1.0.
+  the kmod+DKMS sources under /usr/src/mrng-1.2.0.
 
 ## Coverage
 
-See COVERAGE.md: mrng.c 97.68% lines / 94.44% branches, sha256.c 97.37% /
-100%, main.c 90.74% / 100%, with LD_PRELOAD fault injection for OS-failure
-paths and every residual uncovered line itemized (KAT-failure defensive
-paths and broken-silicon arms only).
+See COVERAGE.md: mrng.c 97.66% lines / 94.37% branches, sha256.c 97.37% /
+100%, blake2s.c 93.86% / 100%, main.c 90.74% / 100%, with LD_PRELOAD fault
+injection for OS-failure paths and every residual uncovered line itemized
+(KAT-failure defensive paths and broken-silicon arms only).

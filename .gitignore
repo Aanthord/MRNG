@@ -1,0 +1,14 @@
+# Build outputs
+*.o
+*.a
+mrng
+mrng_test
+mrng-udtest
+cov_shim.so
+fault_inject.so
+build/
+
+# Coverage artifacts
+*.gcno
+*.gcda
+*.gcov

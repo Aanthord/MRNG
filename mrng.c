@@ -5,9 +5,14 @@
  *   1. Secure memory wipe
  *   2. SP 800-90B continuous health tests (per source)
  *   3. Entropy collectors: OS, timing jitter, hardware RNG, environment
- *   4. Pool mixing + credit accounting
+ *   4. Dual-chain pool mixing + credit accounting
  *   5. Seeding condition with the worst-source-hostile falsifier
- *   6. HMAC extract/expand output with forward ratchet
+ *   6. Output: XOR combiner over both chains + forward ratchet
+ *
+ * Primitive doctrine: every operation runs through TWO independent
+ * chains - HMAC-SHA-256 (chain A) and keyed BLAKE2s (chain B) - and
+ * output is the XOR of the two PRF streams. Neither primitive family is
+ * trusted alone. No SHA-3, no AES. See mrng.h for the full rationale.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -16,6 +21,7 @@
 
 #include "mrng.h"
 #include "sha256.h"
+#include "blake2s.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -155,10 +161,14 @@ static size_t collect_os(uint8_t *buf, size_t len)
  * micro-architectural state) that no single vendor controls end-to-end.
  * Slow by design; this is a seeding source, not a stream source.
  *
- * Internal conditioning: 64 raw timing deltas are hashed into each
- * 32-byte output block. Credit for this source is set very low
- * (0.125 b/b by default) precisely because crediting conditioned output
- * at face value would be circular.
+ * NO internal conditioning, on purpose. Each output byte is the raw
+ * low-order byte of one timing delta. Hashing the deltas before the
+ * health tests would mean the tests certify the hash's whitening, not
+ * the noise source - a stuck clock would pass forever behind SHA-256.
+ * Raw samples keep the SP 800-90B tests honest: a degraded or quantized
+ * timer trips RCT/APT and the source loses all credit. The pool's
+ * extractor does the conditioning, where it belongs. Credit is 1/16 bit
+ * per sample byte, far below any plausible jitter floor.
  */
 
 static uint64_t jitter_now_ns(void)
@@ -175,42 +185,23 @@ static size_t collect_jitter(uint8_t *buf, size_t len)
 {
     /* Scratch memory the work loop walks unpredictably. */
     static uint8_t scratch[4096];
-    sha256_ctx ctx;
     size_t produced = 0;
     uint32_t walker = 0x9e3779b9u;
 
     while (produced < len) {
-        uint64_t deltas[64];
-        int i;
-
-        for (i = 0; i < 64; i++) {
-            uint64_t t0 = jitter_now_ns();
-            int j;
-            /* Data-dependent memory walk + integer churn. The point is
-             * not the values but the timing variance of computing them. */
-            for (j = 0; j < 97; j++) {
-                walker = walker * 1664525u + 1013904223u;
-                walker ^= scratch[walker & 4095];
-                scratch[(walker >> 7) & 4095] =
-                    (uint8_t)(walker ^ (walker >> 13));
-            }
-            deltas[i] = jitter_now_ns() - t0;
+        uint64_t t0 = jitter_now_ns();
+        int j;
+        /* Data-dependent memory walk + integer churn. The point is
+         * not the values but the timing variance of computing them. */
+        for (j = 0; j < 97; j++) {
+            walker = walker * 1664525u + 1013904223u;
+            walker ^= scratch[walker & 4095];
+            scratch[(walker >> 7) & 4095] =
+                (uint8_t)(walker ^ (walker >> 13));
         }
-
-        {
-            uint8_t block[SHA256_DIGEST_SIZE];
-            size_t take = len - produced;
-            sha256_init(&ctx);
-            sha256_update(&ctx, deltas, sizeof(deltas));
-            sha256_update(&ctx, &produced, sizeof(produced));
-            sha256_final(&ctx, block);
-            if (take > sizeof(block))
-                take = sizeof(block);
-            memcpy(buf + produced, block, take);
-            produced += take;
-            mrng_memwipe(block, sizeof(block));
-        }
-        mrng_memwipe(deltas, sizeof(deltas));
+        /* One raw sample per delta: the low-order byte, where the
+         * physical variance lives. */
+        buf[produced++] = (uint8_t)(jitter_now_ns() - t0);
     }
     return produced;
 }
@@ -304,7 +295,7 @@ static size_t collect_env(uint8_t *buf, size_t len)
         clock_t  clk;
     } env;
     struct timespec ts;
-    uint8_t d[SHA256_DIGEST_SIZE];
+    uint8_t d[BLAKE2S_OUT_SIZE];
     size_t take = len < sizeof(d) ? len : sizeof(d);
 
     memset(&env, 0, sizeof(env));
@@ -321,7 +312,9 @@ static size_t collect_env(uint8_t *buf, size_t len)
     env.fn_addr = (void *)&collect_env;    /* ASLR trace */
     env.clk = clock();
 
-    sha256(&env, sizeof(env), d);
+    /* Compaction only (zero credit): BLAKE2s, so this path adds no
+     * SHA-2 dependence. */
+    blake2s(&env, sizeof(env), d);
     memcpy(buf, d, take);
     mrng_memwipe(d, sizeof(d));
     mrng_memwipe(&env, sizeof(env));
@@ -329,30 +322,43 @@ static size_t collect_env(uint8_t *buf, size_t len)
 }
 
 /* ------------------------------------------------------------------ */
-/* 4. Pool mixing + credit                                            */
+/* 4. Dual-chain pool mixing + credit                                 */
 /* ------------------------------------------------------------------ */
 
-/* Domain-separation labels. */
-static const char LBL_MIX[]     = "mrng.mix.v1";
-static const char LBL_EXTRACT[] = "mrng.extract.v1";
-static const char LBL_OUTPUT[]  = "mrng.output.v1";
-static const char LBL_RATCHET[] = "mrng.ratchet.v1";
+/* Domain-separation labels, one set per primitive chain. */
+static const char LBL_INIT_SHA[]    = "mrng.sha2.init.v2";
+static const char LBL_MIX_SHA[]     = "mrng.sha2.mix.v2";
+static const char LBL_EXTRACT_SHA[] = "mrng.sha2.extract.v2";
+static const char LBL_OUTPUT_SHA[]  = "mrng.sha2.output.v2";
+static const char LBL_RATCHET_SHA[] = "mrng.sha2.ratchet.v2";
 
-/* pool' = HMAC(key = pool, msg = label || src || counter || data)
- * Contributory: for the mix to lose entropy the adversary's data would
- * have to steer HMAC-SHA256 outputs, i.e. break the PRF. */
+static const char LBL_INIT_B2[]     = "mrng.b2s.init.v2";
+static const char LBL_MIX_B2[]      = "mrng.b2s.mix.v2";
+static const char LBL_EXTRACT_B2[]  = "mrng.b2s.extract.v2";
+static const char LBL_OUTPUT_B2[]   = "mrng.b2s.output.v2";
+static const char LBL_RATCHET_B2[]  = "mrng.b2s.ratchet.v2";
+
+/* Absorb (label || src || counter || data) into BOTH chains:
+ *
+ *   pool_sha' = HMAC-SHA256(key = pool_sha, msg)
+ *   pool_b2'  = BLAKE2s   (key = pool_b2,  msg)
+ *
+ * Contributory: for either mix to lose entropy the adversary's data
+ * would have to steer that chain's PRF outputs, i.e. break the PRF -
+ * and to hurt the generator it would have to break BOTH. */
 static void pool_mix(mrng_ctx *ctx, uint8_t src, const void *data, size_t len)
 {
     sha256_ctx h;
+    blake2s_ctx b;
     uint8_t k[SHA256_BLOCK_SIZE];
     uint8_t ipad[SHA256_BLOCK_SIZE], opad[SHA256_BLOCK_SIZE];
     uint8_t inner[SHA256_DIGEST_SIZE];
     int i;
 
-    /* Inline HMAC so the (label,src,counter,data) message never needs a
-     * contiguous buffer. */
+    /* Chain A - inline HMAC so the (label,src,counter,data) message
+     * never needs a contiguous buffer. */
     memset(k, 0, sizeof(k));
-    memcpy(k, ctx->pool, MRNG_STATE_SIZE);
+    memcpy(k, ctx->pool_sha, MRNG_STATE_SIZE);
     for (i = 0; i < SHA256_BLOCK_SIZE; i++) {
         ipad[i] = k[i] ^ 0x36;
         opad[i] = k[i] ^ 0x5c;
@@ -360,7 +366,7 @@ static void pool_mix(mrng_ctx *ctx, uint8_t src, const void *data, size_t len)
 
     sha256_init(&h);
     sha256_update(&h, ipad, sizeof(ipad));
-    sha256_update(&h, LBL_MIX, sizeof(LBL_MIX));
+    sha256_update(&h, LBL_MIX_SHA, sizeof(LBL_MIX_SHA));
     sha256_update(&h, &src, 1);
     sha256_update(&h, &ctx->mix_counter, sizeof(ctx->mix_counter));
     sha256_update(&h, data, len);
@@ -369,7 +375,15 @@ static void pool_mix(mrng_ctx *ctx, uint8_t src, const void *data, size_t len)
     sha256_init(&h);
     sha256_update(&h, opad, sizeof(opad));
     sha256_update(&h, inner, sizeof(inner));
-    sha256_final(&h, ctx->pool);
+    sha256_final(&h, ctx->pool_sha);
+
+    /* Chain B - BLAKE2s is natively keyed; same message, own label. */
+    blake2s_init(&b, ctx->pool_b2, MRNG_STATE_SIZE);
+    blake2s_update(&b, LBL_MIX_B2, sizeof(LBL_MIX_B2));
+    blake2s_update(&b, &src, 1);
+    blake2s_update(&b, &ctx->mix_counter, sizeof(ctx->mix_counter));
+    blake2s_update(&b, data, len);
+    blake2s_final(&b, ctx->pool_b2);
 
     ctx->mix_counter++;
 
@@ -398,19 +412,24 @@ int mrng_init(mrng_ctx *ctx)
 {
     memset(ctx, 0, sizeof(*ctx));
 
-    if (sha256_selftest() != 0) {
+    /* BOTH primitive cores must pass their KATs. The combiner tolerates
+     * a cryptanalytic break of one family; it does not tolerate running
+     * on top of a miscompiled or corrupted implementation of either. */
+    if (sha256_selftest() != 0 || blake2s_selftest() != 0) {
         ctx->selftest_ok = 0;
         return -1;
     }
     ctx->selftest_ok = 1;
 
-    /* Initial chaining value: label only. All entropy arrives via mixing. */
-    sha256("mrng.init.v1", 12, ctx->pool);
+    /* Initial chaining values: labels only, one per chain. All entropy
+     * arrives via mixing. */
+    sha256(LBL_INIT_SHA, sizeof(LBL_INIT_SHA), ctx->pool_sha);
+    blake2s(LBL_INIT_B2, sizeof(LBL_INIT_B2), ctx->pool_b2);
 
     ctx->n_sources = MRNG_SRC__COUNT;
     /*                                     name       credit   present */
     source_setup(&ctx->sources[MRNG_SRC_OS],     "os",     128, 1);
-    source_setup(&ctx->sources[MRNG_SRC_JITTER], "jitter",  32, 1);
+    source_setup(&ctx->sources[MRNG_SRC_JITTER], "jitter",  16, 1);
     source_setup(&ctx->sources[MRNG_SRC_HWRNG],  "hwrng",    0, hw_present());
     source_setup(&ctx->sources[MRNG_SRC_ENV],    "env",      0, 1);
     source_setup(&ctx->sources[MRNG_SRC_LOCAL],  "local",    0, 1);
@@ -462,23 +481,27 @@ void mrng_mix_local(mrng_ctx *ctx, const void *data, size_t len)
 
 int mrng_gather(mrng_ctx *ctx)
 {
-    uint8_t buf[64];
+    uint8_t buf[128];
     int contributed = 0;
 
     if (ctx->sources[MRNG_SRC_OS].enabled) {
-        size_t n = collect_os(buf, sizeof(buf));
+        size_t n = collect_os(buf, 64);
         if (n) { ingest(ctx, MRNG_SRC_OS, buf, n); contributed++; }
     }
     if (ctx->sources[MRNG_SRC_JITTER].enabled) {
+        /* 128 raw samples per round: same measurement work as the old
+         * conditioned collector (it burned 128 deltas per round too),
+         * and the same credited rate per delta - but the health tests
+         * now see every delta instead of a hash of them. */
         size_t n = collect_jitter(buf, sizeof(buf));
         if (n) { ingest(ctx, MRNG_SRC_JITTER, buf, n); contributed++; }
     }
     if (ctx->sources[MRNG_SRC_HWRNG].enabled) {
-        size_t n = collect_hw(buf, sizeof(buf));
+        size_t n = collect_hw(buf, 64);
         if (n) { ingest(ctx, MRNG_SRC_HWRNG, buf, n); contributed++; }
     }
     if (ctx->sources[MRNG_SRC_ENV].enabled) {
-        size_t n = collect_env(buf, sizeof(buf));
+        size_t n = collect_env(buf, 64);
         if (n) { ingest(ctx, MRNG_SRC_ENV, buf, n); contributed++; }
     }
 
@@ -521,10 +544,16 @@ int mrng_seed(mrng_ctx *ctx, int max_rounds)
 
     for (round = 0; round < max_rounds; round++) {
         if (mrng_credit_survives_worst_source(ctx)) {
-            /* Fold the pool into the output key and clear the pool for the
-             * next accumulation epoch. */
-            hmac_sha256(ctx->pool, MRNG_STATE_SIZE,
-                        LBL_EXTRACT, sizeof(LBL_EXTRACT), ctx->key);
+            /* Fold each pool into its chain's output key. The two keys
+             * are derived through different primitives, so learning one
+             * chain's key by breaking its hash reveals nothing about
+             * the sibling key. */
+            hmac_sha256(ctx->pool_sha, MRNG_STATE_SIZE,
+                        LBL_EXTRACT_SHA, sizeof(LBL_EXTRACT_SHA),
+                        ctx->key_sha);
+            blake2s_keyed(ctx->pool_b2, MRNG_STATE_SIZE,
+                          LBL_EXTRACT_B2, sizeof(LBL_EXTRACT_B2),
+                          ctx->key_b2);
             ctx->seeded = 1;
             return 0;
         }
@@ -535,13 +564,22 @@ int mrng_seed(mrng_ctx *ctx, int max_rounds)
 }
 
 /* ------------------------------------------------------------------ */
-/* 6. Output: expand + forward ratchet                                */
+/* 6. Output: XOR combiner over both chains + forward ratchet         */
+/*                                                                    */
+/* block = HMAC-SHA256(key_sha, LBL_OUTPUT_SHA || out_ctr || blk)     */
+/*       ^ BLAKE2s   (key_b2,  LBL_OUTPUT_B2  || out_ctr || blk)     */
+/*                                                                    */
+/* The XOR of two PRF streams under independent keys is the standard  */
+/* robust PRF combiner: the result is a secure PRF as long as EITHER  */
+/* underlying PRF is. An adversary who fully breaks SHA-2 still faces */
+/* a one-time-pad-like mask from BLAKE2s, and vice versa. Predicting  */
+/* output therefore requires breaking both design families at once.   */
 /* ------------------------------------------------------------------ */
 
 int mrng_generate(mrng_ctx *ctx, void *out, size_t len)
 {
     uint8_t *o = (uint8_t *)out;
-    uint8_t block[SHA256_DIGEST_SIZE];
+    uint8_t bs[SHA256_DIGEST_SIZE], bb[BLAKE2S_OUT_SIZE];
     uint64_t blk = 0;
     size_t produced = 0;
 
@@ -549,59 +587,64 @@ int mrng_generate(mrng_ctx *ctx, void *out, size_t len)
         return -1;
 
     while (produced < len) {
-        sha256_ctx h;
-        uint8_t k[SHA256_BLOCK_SIZE], ipad[SHA256_BLOCK_SIZE],
-                opad[SHA256_BLOCK_SIZE], inner[SHA256_DIGEST_SIZE];
+        uint8_t msg_sha[sizeof(LBL_OUTPUT_SHA) + 2 * sizeof(uint64_t)];
+        uint8_t msg_b2[sizeof(LBL_OUTPUT_B2) + 2 * sizeof(uint64_t)];
         size_t take;
         int i;
 
-        memset(k, 0, sizeof(k));
-        memcpy(k, ctx->key, MRNG_STATE_SIZE);
-        for (i = 0; i < SHA256_BLOCK_SIZE; i++) {
-            ipad[i] = k[i] ^ 0x36;
-            opad[i] = k[i] ^ 0x5c;
-        }
+        memcpy(msg_sha, LBL_OUTPUT_SHA, sizeof(LBL_OUTPUT_SHA));
+        memcpy(msg_sha + sizeof(LBL_OUTPUT_SHA),
+               &ctx->out_counter, sizeof(uint64_t));
+        memcpy(msg_sha + sizeof(LBL_OUTPUT_SHA) + sizeof(uint64_t),
+               &blk, sizeof(uint64_t));
+        hmac_sha256(ctx->key_sha, MRNG_STATE_SIZE,
+                    msg_sha, sizeof(msg_sha), bs);
 
-        sha256_init(&h);
-        sha256_update(&h, ipad, sizeof(ipad));
-        sha256_update(&h, LBL_OUTPUT, sizeof(LBL_OUTPUT));
-        sha256_update(&h, &ctx->out_counter, sizeof(ctx->out_counter));
-        sha256_update(&h, &blk, sizeof(blk));
-        sha256_final(&h, inner);
-
-        sha256_init(&h);
-        sha256_update(&h, opad, sizeof(opad));
-        sha256_update(&h, inner, sizeof(inner));
-        sha256_final(&h, block);
+        memcpy(msg_b2, LBL_OUTPUT_B2, sizeof(LBL_OUTPUT_B2));
+        memcpy(msg_b2 + sizeof(LBL_OUTPUT_B2),
+               &ctx->out_counter, sizeof(uint64_t));
+        memcpy(msg_b2 + sizeof(LBL_OUTPUT_B2) + sizeof(uint64_t),
+               &blk, sizeof(uint64_t));
+        blake2s_keyed(ctx->key_b2, MRNG_STATE_SIZE,
+                      msg_b2, sizeof(msg_b2), bb);
 
         take = len - produced;
-        if (take > sizeof(block))
-            take = sizeof(block);
-        memcpy(o + produced, block, take);
+        if (take > SHA256_DIGEST_SIZE)
+            take = SHA256_DIGEST_SIZE;
+        for (i = 0; i < (int)take; i++)
+            o[produced + i] = bs[i] ^ bb[i];
         produced += take;
         blk++;
-
-        mrng_memwipe(k, sizeof(k));
-        mrng_memwipe(ipad, sizeof(ipad));
-        mrng_memwipe(opad, sizeof(opad));
-        mrng_memwipe(inner, sizeof(inner));
     }
 
-    /* Forward ratchet: key' = HMAC(key, label || out_counter). The old key
-     * is unrecoverable afterwards, so a later state compromise does not
+    /* Forward ratchet, one per chain, each through its own primitive:
+     * key' = PRF(key, label || out_counter). The old keys are
+     * unrecoverable afterwards, so a later state compromise does not
      * expose this output (backtracking resistance). */
     {
         uint8_t newkey[SHA256_DIGEST_SIZE];
-        uint8_t msg[sizeof(LBL_RATCHET) + sizeof(uint64_t)];
-        memcpy(msg, LBL_RATCHET, sizeof(LBL_RATCHET));
-        memcpy(msg + sizeof(LBL_RATCHET), &ctx->out_counter, sizeof(uint64_t));
-        hmac_sha256(ctx->key, MRNG_STATE_SIZE, msg, sizeof(msg), newkey);
-        memcpy(ctx->key, newkey, MRNG_STATE_SIZE);
+        uint8_t msg[sizeof(LBL_RATCHET_SHA) + sizeof(uint64_t)];
+        memcpy(msg, LBL_RATCHET_SHA, sizeof(LBL_RATCHET_SHA));
+        memcpy(msg + sizeof(LBL_RATCHET_SHA),
+               &ctx->out_counter, sizeof(uint64_t));
+        hmac_sha256(ctx->key_sha, MRNG_STATE_SIZE, msg, sizeof(msg), newkey);
+        memcpy(ctx->key_sha, newkey, MRNG_STATE_SIZE);
+        mrng_memwipe(newkey, sizeof(newkey));
+    }
+    {
+        uint8_t newkey[BLAKE2S_OUT_SIZE];
+        uint8_t msg[sizeof(LBL_RATCHET_B2) + sizeof(uint64_t)];
+        memcpy(msg, LBL_RATCHET_B2, sizeof(LBL_RATCHET_B2));
+        memcpy(msg + sizeof(LBL_RATCHET_B2),
+               &ctx->out_counter, sizeof(uint64_t));
+        blake2s_keyed(ctx->key_b2, MRNG_STATE_SIZE, msg, sizeof(msg), newkey);
+        memcpy(ctx->key_b2, newkey, MRNG_STATE_SIZE);
         mrng_memwipe(newkey, sizeof(newkey));
     }
 
     ctx->out_counter++;
-    mrng_memwipe(block, sizeof(block));
+    mrng_memwipe(bs, sizeof(bs));
+    mrng_memwipe(bb, sizeof(bb));
     return 0;
 }
 
@@ -614,7 +657,8 @@ void mrng_report(const mrng_ctx *ctx, char *buf, size_t buflen)
     int i, off = 0;
 
     off += snprintf(buf + off, buflen > (size_t)off ? buflen - off : 0,
-        "MRNG status: selftest=%s seeded=%s\n"
+        "MRNG status: selftest=%s seeded=%s "
+        "combiner=HMAC-SHA-256(x)BLAKE2s\n"
         "credited=%llu bits, worst-case(-max source)=%llu bits, "
         "threshold=%d, survives-worst-source=%s\n",
         ctx->selftest_ok ? "ok" : "FAIL",
