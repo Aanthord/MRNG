@@ -28,8 +28,8 @@ mkdir -p "${ROOT}/DEBIAN" \
          "${ROOT}/usr/share/doc/mrng"
 
 install -m 0755 mrng                    "${ROOT}/usr/bin/mrng"
-ar rcs "${ROOT}/usr/lib/x86_64-linux-gnu/libmrng.a" sha256.o mrng.o
-install -m 0644 mrng.h sha256.h         "${ROOT}/usr/include/mrng/"
+ar rcs "${ROOT}/usr/lib/x86_64-linux-gnu/libmrng.a" sha256.o blake2s.o mrng.o
+install -m 0644 mrng.h sha256.h blake2s.h "${ROOT}/usr/include/mrng/"
 install -m 0644 packaging/deb/control   "${ROOT}/DEBIAN/control"
 install -m 0644 README.md               "${ROOT}/usr/share/doc/mrng/README.md"
 gzip -9nc packaging/deb/mrng.1        > "${ROOT}/usr/share/man/man1/mrng.1.gz"

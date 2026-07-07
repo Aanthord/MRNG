@@ -12,15 +12,18 @@
  *                survives-worst-source fact as a queryable field.
  *
  * In-kernel source mapping:
- *   "os"     -> get_random_bytes() (the kernel CRNG itself), credit 0.5 b/b
- *   "jitter" -> ktime_get_ns() timing variance over churn,   credit 0.125 b/b
+ *   "os"     -> get_random_bytes() (the kernel CRNG itself), credit 0.5 b/byte
+ *   "jitter" -> ktime_get_ns() timing variance over churn,   credit 1/16 b/byte
  *   "hwrng"  -> arch_get_random_seed_long(s) (RDSEED etc.),  credit ZERO
  *   "env"    -> jiffies/ktime/pid/stack trace,               credit ZERO
  *   "local"  -> write(2) from userspace,                     credit ZERO
  *
- * The SHA-256/HMAC extractor is the exact same translation unit as
- * userspace (sha256.c, included below), so the mixing construction is
+ * The extraction cores are the exact same translation units as userspace
+ * (sha256.c and blake2s.c, included below), so the mixing construction is
  * bit-for-bit identical across the library, the CLI, and the device.
+ * As in userspace, no single primitive family is trusted: every operation
+ * runs through both an HMAC-SHA-256 chain and a keyed BLAKE2s chain, and
+ * read(2) output is the XOR of the two PRF streams. No SHA-3, no AES.
  *
  * Build: make (against target kernel headers)   Install: see kmod/README.md
  * Tested target: Linux >= 5.10, x86_64 and aarch64.
@@ -43,10 +46,11 @@
 #include <linux/string.h>
 #include <linux/version.h>
 
-/* Shared extractor: identical bits to the userspace build. Resolved from
+/* Shared extractors: identical bits to the userspace build. Resolved from
  * the same directory (DKMS tree) or the parent directory (repo tree, via
  * ccflags-y += -I$(src)/.. in the Makefile). */
 #include "sha256.c"
+#include "blake2s.c"
 
 #define MRNG_SECURITY_BITS 256
 #define MRNG_STATE_SIZE    32
@@ -151,8 +155,10 @@ struct ksource {
 
 static struct {
     struct mutex   lock;
-    u8             pool[MRNG_STATE_SIZE];
-    u8             key[MRNG_STATE_SIZE];
+    u8             pool_sha[MRNG_STATE_SIZE]; /* chain A: HMAC-SHA-256 */
+    u8             pool_b2[MRNG_STATE_SIZE];  /* chain B: keyed BLAKE2s */
+    u8             key_sha[MRNG_STATE_SIZE];
+    u8             key_b2[MRNG_STATE_SIZE];
     u64            mix_counter;
     u64            out_counter;
     int            seeded;
@@ -160,22 +166,30 @@ static struct {
     u8             jitter_scratch[4096];
 } st;
 
-static const char LBL_MIX[]     = "mrng.mix.v1";
-static const char LBL_EXTRACT[] = "mrng.extract.v1";
-static const char LBL_OUTPUT[]  = "mrng.output.v1";
-static const char LBL_RATCHET[] = "mrng.ratchet.v1";
+static const char LBL_INIT_SHA[]    = "mrng.sha2.init.v2";
+static const char LBL_MIX_SHA[]     = "mrng.sha2.mix.v2";
+static const char LBL_EXTRACT_SHA[] = "mrng.sha2.extract.v2";
+static const char LBL_OUTPUT_SHA[]  = "mrng.sha2.output.v2";
+static const char LBL_RATCHET_SHA[] = "mrng.sha2.ratchet.v2";
 
-/* pool' = HMAC(pool, label || src || counter || data). Identical
+static const char LBL_INIT_B2[]     = "mrng.b2s.init.v2";
+static const char LBL_MIX_B2[]      = "mrng.b2s.mix.v2";
+static const char LBL_EXTRACT_B2[]  = "mrng.b2s.extract.v2";
+static const char LBL_OUTPUT_B2[]   = "mrng.b2s.output.v2";
+static const char LBL_RATCHET_B2[]  = "mrng.b2s.ratchet.v2";
+
+/* Absorb (label || src || counter || data) into BOTH chains. Identical
  * construction to userspace pool_mix(). Caller holds st.lock. */
 static void kpool_mix(u8 src_id, const void *data, size_t len)
 {
     sha256_ctx h;
+    blake2s_ctx b;
     u8 k[SHA256_BLOCK_SIZE], ipad[SHA256_BLOCK_SIZE], opad[SHA256_BLOCK_SIZE];
     u8 inner[SHA256_DIGEST_SIZE];
     int i;
 
     memset(k, 0, sizeof(k));
-    memcpy(k, st.pool, MRNG_STATE_SIZE);
+    memcpy(k, st.pool_sha, MRNG_STATE_SIZE);
     for (i = 0; i < SHA256_BLOCK_SIZE; i++) {
         ipad[i] = k[i] ^ 0x36;
         opad[i] = k[i] ^ 0x5c;
@@ -183,7 +197,7 @@ static void kpool_mix(u8 src_id, const void *data, size_t len)
 
     sha256_init(&h);
     sha256_update(&h, ipad, sizeof(ipad));
-    sha256_update(&h, LBL_MIX, sizeof(LBL_MIX));
+    sha256_update(&h, LBL_MIX_SHA, sizeof(LBL_MIX_SHA));
     sha256_update(&h, &src_id, 1);
     sha256_update(&h, &st.mix_counter, sizeof(st.mix_counter));
     sha256_update(&h, data, len);
@@ -192,7 +206,14 @@ static void kpool_mix(u8 src_id, const void *data, size_t len)
     sha256_init(&h);
     sha256_update(&h, opad, sizeof(opad));
     sha256_update(&h, inner, sizeof(inner));
-    sha256_final(&h, st.pool);
+    sha256_final(&h, st.pool_sha);
+
+    blake2s_init(&b, st.pool_b2, MRNG_STATE_SIZE);
+    blake2s_update(&b, LBL_MIX_B2, sizeof(LBL_MIX_B2));
+    blake2s_update(&b, &src_id, 1);
+    blake2s_update(&b, &st.mix_counter, sizeof(st.mix_counter));
+    blake2s_update(&b, data, len);
+    blake2s_final(&b, st.pool_b2);
 
     st.mix_counter++;
 
@@ -228,41 +249,25 @@ static size_t kcollect_os(u8 *buf, size_t len)
     return len;
 }
 
+/* RAW samples - one low-order byte per timing delta, no conditioning -
+ * so the health tests see the noise source itself, not a hash of it.
+ * A stuck or coarsely quantized clock trips RCT/APT and loses credit. */
 static size_t kcollect_jitter(u8 *buf, size_t len)
 {
-    sha256_ctx ctx;
     size_t produced = 0;
     u32 walker = 0x9e3779b9u;
 
     while (produced < len) {
-        u64 deltas[64];
-        int i, j;
+        u64 t0 = ktime_get_ns();
+        int j;
 
-        for (i = 0; i < 64; i++) {
-            u64 t0 = ktime_get_ns();
-            for (j = 0; j < 97; j++) {
-                walker = walker * 1664525u + 1013904223u;
-                walker ^= st.jitter_scratch[walker & 4095];
-                st.jitter_scratch[(walker >> 7) & 4095] =
-                    (u8)(walker ^ (walker >> 13));
-            }
-            deltas[i] = ktime_get_ns() - t0;
+        for (j = 0; j < 97; j++) {
+            walker = walker * 1664525u + 1013904223u;
+            walker ^= st.jitter_scratch[walker & 4095];
+            st.jitter_scratch[(walker >> 7) & 4095] =
+                (u8)(walker ^ (walker >> 13));
         }
-
-        {
-            u8 block[SHA256_DIGEST_SIZE];
-            size_t take = len - produced;
-            sha256_init(&ctx);
-            sha256_update(&ctx, deltas, sizeof(deltas));
-            sha256_update(&ctx, &produced, sizeof(produced));
-            sha256_final(&ctx, block);
-            if (take > sizeof(block))
-                take = sizeof(block);
-            memcpy(buf + produced, block, take);
-            produced += take;
-            memzero_explicit(block, sizeof(block));
-        }
-        memzero_explicit(deltas, sizeof(deltas));
+        buf[produced++] = (u8)(ktime_get_ns() - t0);
     }
     return produced;
 }
@@ -296,7 +301,7 @@ static size_t kcollect_env(u8 *buf, size_t len)
         void *stack_addr;
         void *fn_addr;
     } env;
-    u8 d[SHA256_DIGEST_SIZE];
+    u8 d[BLAKE2S_OUT_SIZE];
     size_t take = len < sizeof(d) ? len : sizeof(d);
 
     memset(&env, 0, sizeof(env));
@@ -307,7 +312,8 @@ static size_t kcollect_env(u8 *buf, size_t len)
     env.stack_addr = (void *)&env;
     env.fn_addr = (void *)&kcollect_env;
 
-    sha256(&env, sizeof(env), d);
+    /* Compaction only (zero credit); BLAKE2s keeps SHA-2 out of this path. */
+    blake2s(&env, sizeof(env), d);
     memcpy(buf, d, take);
     memzero_explicit(d, sizeof(d));
     memzero_explicit(&env, sizeof(env));
@@ -345,17 +351,18 @@ static int ksurvives_worst_source(void)
 /* Caller holds st.lock. */
 static int kgather(void)
 {
-    u8 buf[64];
+    u8 buf[128];
     int contributed = 0;
     size_t n;
 
-    n = kcollect_os(buf, sizeof(buf));
+    n = kcollect_os(buf, 64);
     if (n) { kingest(KSRC_OS, buf, n); contributed++; }
+    /* 128 raw jitter samples per round; see kcollect_jitter(). */
     n = kcollect_jitter(buf, sizeof(buf));
     if (n) { kingest(KSRC_JITTER, buf, n); contributed++; }
-    n = kcollect_hw(buf, sizeof(buf));
+    n = kcollect_hw(buf, 64);
     if (n) { kingest(KSRC_HWRNG, buf, n); contributed++; }
-    n = kcollect_env(buf, sizeof(buf));
+    n = kcollect_env(buf, 64);
     if (n) { kingest(KSRC_ENV, buf, n); contributed++; }
 
     memzero_explicit(buf, sizeof(buf));
@@ -369,8 +376,12 @@ static int kseed(int max_rounds)
 
     for (round = 0; round < max_rounds; round++) {
         if (ksurvives_worst_source()) {
-            hmac_sha256(st.pool, MRNG_STATE_SIZE,
-                        LBL_EXTRACT, sizeof(LBL_EXTRACT), st.key);
+            hmac_sha256(st.pool_sha, MRNG_STATE_SIZE,
+                        LBL_EXTRACT_SHA, sizeof(LBL_EXTRACT_SHA),
+                        st.key_sha);
+            blake2s_keyed(st.pool_b2, MRNG_STATE_SIZE,
+                          LBL_EXTRACT_B2, sizeof(LBL_EXTRACT_B2),
+                          st.key_b2);
             st.seeded = 1;
             return 0;
         }
@@ -381,64 +392,68 @@ static int kseed(int max_rounds)
 }
 
 /* Caller holds st.lock. Output + forward ratchet, identical construction
- * to userspace mrng_generate(). */
+ * to userspace mrng_generate():
+ *   block = HMAC-SHA256(key_sha, ...) XOR BLAKE2s(key_b2, ...)
+ * so predicting output requires breaking both primitive families. */
 static void kgenerate(u8 *out, size_t len)
 {
-    u8 block[SHA256_DIGEST_SIZE];
+    u8 bs[SHA256_DIGEST_SIZE], bb[BLAKE2S_OUT_SIZE];
     u64 blk = 0;
     size_t produced = 0;
 
     while (produced < len) {
-        sha256_ctx h;
-        u8 k[SHA256_BLOCK_SIZE], ipad[SHA256_BLOCK_SIZE],
-           opad[SHA256_BLOCK_SIZE], inner[SHA256_DIGEST_SIZE];
+        u8 msg_sha[sizeof(LBL_OUTPUT_SHA) + 2 * sizeof(u64)];
+        u8 msg_b2[sizeof(LBL_OUTPUT_B2) + 2 * sizeof(u64)];
         size_t take;
         int i;
 
-        memset(k, 0, sizeof(k));
-        memcpy(k, st.key, MRNG_STATE_SIZE);
-        for (i = 0; i < SHA256_BLOCK_SIZE; i++) {
-            ipad[i] = k[i] ^ 0x36;
-            opad[i] = k[i] ^ 0x5c;
-        }
+        memcpy(msg_sha, LBL_OUTPUT_SHA, sizeof(LBL_OUTPUT_SHA));
+        memcpy(msg_sha + sizeof(LBL_OUTPUT_SHA),
+               &st.out_counter, sizeof(u64));
+        memcpy(msg_sha + sizeof(LBL_OUTPUT_SHA) + sizeof(u64),
+               &blk, sizeof(u64));
+        hmac_sha256(st.key_sha, MRNG_STATE_SIZE,
+                    msg_sha, sizeof(msg_sha), bs);
 
-        sha256_init(&h);
-        sha256_update(&h, ipad, sizeof(ipad));
-        sha256_update(&h, LBL_OUTPUT, sizeof(LBL_OUTPUT));
-        sha256_update(&h, &st.out_counter, sizeof(st.out_counter));
-        sha256_update(&h, &blk, sizeof(blk));
-        sha256_final(&h, inner);
-
-        sha256_init(&h);
-        sha256_update(&h, opad, sizeof(opad));
-        sha256_update(&h, inner, sizeof(inner));
-        sha256_final(&h, block);
+        memcpy(msg_b2, LBL_OUTPUT_B2, sizeof(LBL_OUTPUT_B2));
+        memcpy(msg_b2 + sizeof(LBL_OUTPUT_B2),
+               &st.out_counter, sizeof(u64));
+        memcpy(msg_b2 + sizeof(LBL_OUTPUT_B2) + sizeof(u64),
+               &blk, sizeof(u64));
+        blake2s_keyed(st.key_b2, MRNG_STATE_SIZE,
+                      msg_b2, sizeof(msg_b2), bb);
 
         take = len - produced;
-        if (take > sizeof(block))
-            take = sizeof(block);
-        memcpy(out + produced, block, take);
+        if (take > SHA256_DIGEST_SIZE)
+            take = SHA256_DIGEST_SIZE;
+        for (i = 0; i < (int)take; i++)
+            out[produced + i] = bs[i] ^ bb[i];
         produced += take;
         blk++;
-
-        memzero_explicit(k, sizeof(k));
-        memzero_explicit(ipad, sizeof(ipad));
-        memzero_explicit(opad, sizeof(opad));
-        memzero_explicit(inner, sizeof(inner));
     }
 
     {
         u8 newkey[SHA256_DIGEST_SIZE];
-        u8 msg[sizeof(LBL_RATCHET) + sizeof(u64)];
-        memcpy(msg, LBL_RATCHET, sizeof(LBL_RATCHET));
-        memcpy(msg + sizeof(LBL_RATCHET), &st.out_counter, sizeof(u64));
-        hmac_sha256(st.key, MRNG_STATE_SIZE, msg, sizeof(msg), newkey);
-        memcpy(st.key, newkey, MRNG_STATE_SIZE);
+        u8 msg[sizeof(LBL_RATCHET_SHA) + sizeof(u64)];
+        memcpy(msg, LBL_RATCHET_SHA, sizeof(LBL_RATCHET_SHA));
+        memcpy(msg + sizeof(LBL_RATCHET_SHA), &st.out_counter, sizeof(u64));
+        hmac_sha256(st.key_sha, MRNG_STATE_SIZE, msg, sizeof(msg), newkey);
+        memcpy(st.key_sha, newkey, MRNG_STATE_SIZE);
+        memzero_explicit(newkey, sizeof(newkey));
+    }
+    {
+        u8 newkey[BLAKE2S_OUT_SIZE];
+        u8 msg[sizeof(LBL_RATCHET_B2) + sizeof(u64)];
+        memcpy(msg, LBL_RATCHET_B2, sizeof(LBL_RATCHET_B2));
+        memcpy(msg + sizeof(LBL_RATCHET_B2), &st.out_counter, sizeof(u64));
+        blake2s_keyed(st.key_b2, MRNG_STATE_SIZE, msg, sizeof(msg), newkey);
+        memcpy(st.key_b2, newkey, MRNG_STATE_SIZE);
         memzero_explicit(newkey, sizeof(newkey));
     }
 
     st.out_counter++;
-    memzero_explicit(block, sizeof(block));
+    memzero_explicit(bs, sizeof(bs));
+    memzero_explicit(bb, sizeof(bb));
 }
 
 /* ------------------------------------------------------------------ */
@@ -584,13 +599,18 @@ static int __init mrng_init_module(void)
         pr_err("mrng: SHA-256/HMAC known-answer self-test FAILED, aborting\n");
         return -EINVAL;
     }
+    if (blake2s_selftest() != 0) {
+        pr_err("mrng: BLAKE2s known-answer self-test FAILED, aborting\n");
+        return -EINVAL;
+    }
 
     memset(&st, 0, sizeof(st));
     mutex_init(&st.lock);
-    sha256("mrng.init.v1", 12, st.pool);
+    sha256(LBL_INIT_SHA, sizeof(LBL_INIT_SHA), st.pool_sha);
+    blake2s(LBL_INIT_B2, sizeof(LBL_INIT_B2), st.pool_b2);
 
     ksource_setup(KSRC_OS,     "os",     128);
-    ksource_setup(KSRC_JITTER, "jitter",  32);
+    ksource_setup(KSRC_JITTER, "jitter",  16);
     ksource_setup(KSRC_HWRNG,  "hwrng",    0);
     ksource_setup(KSRC_ENV,    "env",      0);
     ksource_setup(KSRC_LOCAL,  "local",    0);
@@ -626,4 +646,4 @@ module_exit(mrng_exit_module);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("Michael A. Doran Jr. / Pinnacle Quantum Group, Inc.");
 MODULE_DESCRIPTION("MRNG: multi-source RNG with zero-trust entropy credit");
-MODULE_VERSION("1.1.0");
+MODULE_VERSION("1.2.0");

@@ -18,7 +18,8 @@
  *      AT ZERO by default. A backdoored on-die RNG cannot reduce security
  *      below the software floor, because contributory mixing through a
  *      cryptographic extractor means a hostile input cannot cancel honest
- *      inputs (it would need to invert/predict SHA-256 to do so).
+ *      inputs (it would need to invert/predict BOTH chains' PRFs -
+ *      HMAC-SHA-256 and keyed BLAKE2s - to do so).
  *
  *   4. Statistical tests cannot prove randomness; they can only falsify a
  *      source. Continuous health tests (SP 800-90B 4.4: repetition count
@@ -26,16 +27,40 @@
  *      credit is revoked; its bytes are still mixed (they can't hurt) but
  *      they no longer count toward the threshold.
  *
- *   5. Output is computed via HMAC-based extract-then-expand with a forward
- *      ratchet: compromise of the pool state at time T does not reveal
- *      outputs before T (backtracking resistance), and reseeding restores
+ *   5. Output is computed via extract-then-expand with a forward ratchet:
+ *      compromise of the pool state at time T does not reveal outputs
+ *      before T (backtracking resistance), and reseeding restores
  *      security after T (prediction resistance given fresh entropy).
+ *
+ *   6. No single cryptographic PRIMITIVE is trusted either. The doctrine
+ *      that applies to entropy sources applies to the hash functions
+ *      standing between the pool and the output: a standardized primitive
+ *      is a design you did not audit, from a process you did not control.
+ *      MRNG therefore runs TWO fully independent chains through every
+ *      operation - mixing, extraction, expansion, ratchet:
+ *
+ *        chain A: HMAC-SHA-256   (FIPS 180-4/198-1; Merkle-Damgard;
+ *                                 NSA design, NIST standardization)
+ *        chain B: keyed BLAKE2s  (RFC 7693; ChaCha/ARX core, HAIFA-style
+ *                                 counter; academic design lineage,
+ *                                 outside the NSA/NIST pipeline)
+ *
+ *      Every collected byte is absorbed by BOTH chains, and every output
+ *      block is the XOR of the two chains' PRF streams under independent
+ *      keys - the classic robust PRF combiner. Predicting output requires
+ *      breaking BOTH families simultaneously; a catastrophic failure of
+ *      either one (structural break, hidden weakness, backdoored
+ *      constants) leaves the generator exactly as strong as the survivor.
+ *      Deliberately NOT SHA-3/Keccak and NOT AES anywhere: the second
+ *      primitive must come from an unrelated design family AND an
+ *      unrelated selection process, or the hedge is theater.
  *
  * WHAT THIS IS NOT:
  *   - Not a NIST-validated DRBG. The construction is conservative and
- *     standard (HMAC extract/expand, 90B-style health tests) but the module
- *     itself has not been through CAVP/CMVP. For validated deployments,
- *     use this as the seeding layer in front of a validated DRBG.
+ *     standard (extract/expand, PRF combiner, 90B-style health tests) but
+ *     the module itself has not been through CAVP/CMVP. For validated
+ *     deployments, use this as the seeding layer in front of a validated
+ *     DRBG.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -59,7 +84,9 @@ extern "C" {
  * worst-source-hostile test (see below). */
 #define MRNG_SECURITY_BITS 256
 
-/* Pool state size (two SHA-256 chaining values: mixing chain + ratchet). */
+/* Chaining-value size PER CHAIN (SHA-256 and BLAKE2s both emit 32 bytes;
+ * each of the two primitive chains keeps its own pool and output key of
+ * this size). */
 #define MRNG_STATE_SIZE 32
 
 /* Maximum number of registered sources. */
@@ -71,7 +98,9 @@ extern "C" {
 
 typedef enum {
     MRNG_SRC_OS       = 0,  /* getrandom(2) / /dev/urandom               */
-    MRNG_SRC_JITTER   = 1,  /* CPU timing-jitter harvester (software)     */
+    MRNG_SRC_JITTER   = 1,  /* CPU timing-jitter harvester (software).
+                               RAW samples - no hash conditioning - so the
+                               health tests see the noise source itself   */
     MRNG_SRC_HWRNG    = 2,  /* RDSEED/RDRAND if present. CREDIT: ZERO     */
     MRNG_SRC_ENV      = 3,  /* environmental trace: pids, clocks, ASLR.
                                CREDIT: ZERO (binding/trace only)          */
@@ -84,17 +113,17 @@ typedef enum {
 /* Per-source credit policy                                           */
 /* ------------------------------------------------------------------ */
 
-/* Credited min-entropy, expressed in BITS PER 8 BITS OF INPUT, scaled by
- * 256 for fixed-point (so 256 = full credit, 0 = zero credit).
+/* Credited min-entropy, expressed in BITS PER BYTE OF INPUT, scaled by
+ * 256 for fixed-point: credited_bits = bytes * credit_x256 / 256, so
+ * 2048 = full credit (8 bits/byte), 256 = 1 bit/byte, 0 = zero credit.
  * Defaults are deliberately conservative:
- *   OS:      128/256  (0.5 bits per bit)  - credited but discounted
- *   JITTER:   32/256  (0.125 bits per bit) - heavy discount; the harvester
- *                                            already conditions internally
+ *   OS:      128/256  (0.5 bits per byte, 1/16 of face value)
+ *   JITTER:   16/256  (1/16 bit per RAW timing sample)
  *   HWRNG:     0      - mixed, never credited
  *   ENV:       0      - mixed, never credited
  *   LOCAL:     0      - mixed, never credited unless caller overrides
  */
-#define MRNG_CREDIT_FULL 256
+#define MRNG_CREDIT_FULL 2048
 
 /* ------------------------------------------------------------------ */
 /* Health test state (SP 800-90B section 4.4, per source)             */
@@ -135,8 +164,13 @@ typedef struct {
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    uint8_t      pool[MRNG_STATE_SIZE];   /* mixing chain value  */
-    uint8_t      key[MRNG_STATE_SIZE];    /* output/ratchet key  */
+    /* Two fully independent primitive chains. Chain A: HMAC-SHA-256.
+     * Chain B: keyed BLAKE2s. Both absorb every input; output is the
+     * XOR of both PRF streams. */
+    uint8_t      pool_sha[MRNG_STATE_SIZE]; /* chain A mixing value   */
+    uint8_t      pool_b2[MRNG_STATE_SIZE];  /* chain B mixing value   */
+    uint8_t      key_sha[MRNG_STATE_SIZE];  /* chain A output/ratchet */
+    uint8_t      key_b2[MRNG_STATE_SIZE];   /* chain B output/ratchet */
     uint64_t     mix_counter;
     uint64_t     out_counter;
     mrng_source  sources[MRNG_MAX_SOURCES];
@@ -149,8 +183,10 @@ typedef struct {
 /* API                                                                */
 /* ------------------------------------------------------------------ */
 
-/* Initialize the context, run the SHA-256/HMAC known-answer self-test,
- * register the built-in sources, and detect hardware capabilities.
+/* Initialize the context, run the SHA-256/HMAC AND BLAKE2s known-answer
+ * self-tests (both must pass - a broken primitive is a hard stop even
+ * though its sibling would carry the combiner), register the built-in
+ * sources, and detect hardware capabilities.
  * Returns 0 on success, nonzero on self-test failure. */
 int mrng_init(mrng_ctx *ctx);
 

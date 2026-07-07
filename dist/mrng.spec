@@ -1,5 +1,5 @@
 Name:           mrng
-Version:        1.1.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Multi-source RNG with zero-trust entropy credit accounting
 License:        MIT
@@ -10,7 +10,8 @@ BuildRequires:  gcc, make
 %description
 MRNG mixes multiple independent entropy sources (OS CSPRNG, CPU timing
 jitter, hardware RNG, environmental trace, caller-contributed secrets)
-through a domain-separated HMAC-SHA256 extractor with per-source
+through two independent domain-separated extractor chains (HMAC-SHA-256
+and keyed BLAKE2s, output XOR-combined) with per-source
 SP 800-90B health tests and conservative credit accounting. Output is
 refused unless credited entropy survives the total compromise of the
 single most-credited source. Hardware RNG output is mixed but credited
@@ -38,12 +39,18 @@ make test
 /usr/lib/libmrng.a
 /usr/include/mrng/mrng.h
 /usr/include/mrng/sha256.h
+/usr/include/mrng/blake2s.h
 /usr/share/doc/mrng/README.md
 /usr/share/doc/mrng/LICENSE
-/usr/src/mrng-1.1.0/
+/usr/src/mrng-1.2.0/
 /lib/udev/rules.d/99-mrng.rules
 
 %changelog
+* Tue Jul 07 2026 Michael A. Doran Jr. <ceo@pinnaclequantum.example> - 1.2.0-1
+- dual-primitive extraction: HMAC-SHA-256 x BLAKE2s XOR combiner everywhere
+- BLAKE2s core with keyed mode + KAT self-test (both cores must pass)
+- raw-sample jitter collection: 90B health tests see the noise source
+- combiner falsifier test (T18); credit-unit documentation fix
 * Tue Jul 07 2026 Michael A. Doran Jr. <ceo@pinnaclequantum.example> - 1.1.0-1
 - /dev/mrng kernel module (misc device, DKMS sources)
 - mrng-udtest upper-dimensional structural analysis battery

@@ -11,6 +11,7 @@
 
 #include "mrng.h"
 #include "sha256.h"
+#include "blake2s.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,10 +24,11 @@ static int failures = 0;
     else      { printf("FAIL  %s\n", name); failures++; }        \
 } while (0)
 
-/* T1: cryptographic core known-answer tests. */
+/* T1: cryptographic core known-answer tests - BOTH primitive families. */
 static void t1_selftest(void)
 {
     CHECK(sha256_selftest() == 0, "T1 SHA-256 / HMAC known-answer vectors");
+    CHECK(blake2s_selftest() == 0, "T1 BLAKE2s known-answer vectors");
 }
 
 /* T2: generator refuses to emit before seeding. */
@@ -165,26 +167,33 @@ static void t7_trip_revokes_credit(void)
     mrng_destroy(&ctx);
 }
 
-/* T8: outputs differ call-to-call and run-to-run basics; forward ratchet
- * changes the key after every generate. */
+/* T8: outputs differ call-to-call and run-to-run basics; the forward
+ * ratchet advances BOTH chain keys after every generate. */
 static void t8_output_sanity(void)
 {
     mrng_ctx ctx;
-    uint8_t a[64], b[64], key_before[MRNG_STATE_SIZE], key_after[MRNG_STATE_SIZE];
+    uint8_t a[64], b[64];
+    uint8_t ks_before[MRNG_STATE_SIZE], ks_after[MRNG_STATE_SIZE];
+    uint8_t kb_before[MRNG_STATE_SIZE], kb_after[MRNG_STATE_SIZE];
     mrng_init(&ctx);
     if (mrng_seed(&ctx, 200) != 0) {
         CHECK(0, "T8 (seed failed; cannot run output sanity)");
         return;
     }
-    memcpy(key_before, ctx.key, sizeof(key_before));
+    memcpy(ks_before, ctx.key_sha, sizeof(ks_before));
+    memcpy(kb_before, ctx.key_b2, sizeof(kb_before));
     mrng_generate(&ctx, a, sizeof(a));
-    memcpy(key_after, ctx.key, sizeof(key_after));
+    memcpy(ks_after, ctx.key_sha, sizeof(ks_after));
+    memcpy(kb_after, ctx.key_b2, sizeof(kb_after));
     mrng_generate(&ctx, b, sizeof(b));
 
     CHECK(memcmp(a, b, sizeof(a)) != 0,
           "T8 consecutive outputs differ");
-    CHECK(memcmp(key_before, key_after, sizeof(key_before)) != 0,
-          "T8 forward ratchet replaces the key after each output");
+    CHECK(memcmp(ks_before, ks_after, sizeof(ks_before)) != 0 &&
+          memcmp(kb_before, kb_after, sizeof(kb_before)) != 0,
+          "T8 forward ratchet replaces BOTH chain keys after each output");
+    CHECK(memcmp(ks_after, kb_after, MRNG_STATE_SIZE) != 0,
+          "T8 the two chain keys are distinct");
     {
         /* crude degeneracy check: output is not all-zero / all-equal */
         int all_same = 1;
@@ -196,19 +205,17 @@ static void t8_output_sanity(void)
     mrng_destroy(&ctx);
 }
 
-/* T9: local contributory mix changes the pool (hostile input cannot be a
- * no-op, honest input genuinely contributes). */
+/* T9: local contributory mix changes BOTH pools (hostile input cannot be
+ * a no-op on either chain, honest input genuinely contributes to both). */
 static void t9_local_mix_contributes(void)
 {
     mrng_ctx a, b;
-    uint8_t pa[MRNG_STATE_SIZE], pb[MRNG_STATE_SIZE];
     mrng_init(&a);
     mrng_init(&b);
     mrng_mix_local(&a, "S_local", 7);
-    memcpy(pa, a.pool, sizeof(pa));
-    memcpy(pb, b.pool, sizeof(pb));
-    CHECK(memcmp(pa, pb, sizeof(pa)) != 0,
-          "T9 local contributory material changes the pool state");
+    CHECK(memcmp(a.pool_sha, b.pool_sha, MRNG_STATE_SIZE) != 0 &&
+          memcmp(a.pool_b2, b.pool_b2, MRNG_STATE_SIZE) != 0,
+          "T9 local contributory material changes both chains' pools");
     mrng_destroy(&a);
     mrng_destroy(&b);
 }
@@ -266,15 +273,17 @@ static void t11_health_reentry(void)
           "T11 tripped state is sticky and short-circuits");
 }
 
-/* T12: zero-length local mix is a no-op on the pool. */
+/* T12: zero-length local mix is a no-op on both pools. */
 static void t12_zero_length_mix(void)
 {
     mrng_ctx ctx;
-    uint8_t before[MRNG_STATE_SIZE];
+    uint8_t before_sha[MRNG_STATE_SIZE], before_b2[MRNG_STATE_SIZE];
     mrng_init(&ctx);
-    memcpy(before, ctx.pool, sizeof(before));
+    memcpy(before_sha, ctx.pool_sha, sizeof(before_sha));
+    memcpy(before_b2, ctx.pool_b2, sizeof(before_b2));
     mrng_mix_local(&ctx, "", 0);
-    CHECK(memcmp(before, ctx.pool, sizeof(before)) == 0 &&
+    CHECK(memcmp(before_sha, ctx.pool_sha, sizeof(before_sha)) == 0 &&
+          memcmp(before_b2, ctx.pool_b2, sizeof(before_b2)) == 0 &&
           ctx.sources[MRNG_SRC_LOCAL].bytes_contributed == 0,
           "T12 zero-length contribution is a no-op");
     mrng_destroy(&ctx);
@@ -368,6 +377,54 @@ static void t17_seed_idempotent(void)
 }
 
 
+/* T18: THE COMBINER FALSIFIER. Recompute both per-primitive PRF streams
+ * independently and verify the emitted block is exactly their XOR - and
+ * that it equals neither stream alone. This proves structurally that no
+ * single hash family determines the output: an adversary owning SHA-2
+ * outright still faces the BLAKE2s mask, and vice versa. If someone
+ * quietly reworks mrng_generate() to lean on one primitive, this goes
+ * red. */
+static void t18_xor_combiner(void)
+{
+    static const char L_SHA[] = "mrng.sha2.output.v2";
+    static const char L_B2[]  = "mrng.b2s.output.v2";
+    mrng_ctx ctx;
+    uint8_t key_sha[MRNG_STATE_SIZE], key_b2[MRNG_STATE_SIZE];
+    uint8_t msg_sha[sizeof(L_SHA) + 16], msg_b2[sizeof(L_B2) + 16];
+    uint8_t bs[32], bb[32], expect[32], got[32];
+    uint64_t ctr, blk = 0;
+    int i;
+
+    mrng_init(&ctx);
+    if (mrng_seed(&ctx, 200) != 0) {
+        CHECK(0, "T18 (seed failed; cannot run combiner falsifier)");
+        return;
+    }
+    memcpy(key_sha, ctx.key_sha, sizeof(key_sha));
+    memcpy(key_b2, ctx.key_b2, sizeof(key_b2));
+    ctr = ctx.out_counter;
+
+    memcpy(msg_sha, L_SHA, sizeof(L_SHA));
+    memcpy(msg_sha + sizeof(L_SHA), &ctr, 8);
+    memcpy(msg_sha + sizeof(L_SHA) + 8, &blk, 8);
+    hmac_sha256(key_sha, sizeof(key_sha), msg_sha, sizeof(msg_sha), bs);
+
+    memcpy(msg_b2, L_B2, sizeof(L_B2));
+    memcpy(msg_b2 + sizeof(L_B2), &ctr, 8);
+    memcpy(msg_b2 + sizeof(L_B2) + 8, &blk, 8);
+    blake2s_keyed(key_b2, sizeof(key_b2), msg_b2, sizeof(msg_b2), bb);
+
+    for (i = 0; i < 32; i++)
+        expect[i] = bs[i] ^ bb[i];
+
+    mrng_generate(&ctx, got, sizeof(got));
+    CHECK(memcmp(got, expect, 32) == 0,
+          "T18 FALSIFIER: output is exactly HMAC-SHA-256 XOR BLAKE2s");
+    CHECK(memcmp(got, bs, 32) != 0 && memcmp(got, bb, 32) != 0,
+          "T18 FALSIFIER: output equals neither primitive's stream alone");
+    mrng_destroy(&ctx);
+}
+
 int main(void)
 {
     printf("MRNG test suite\n===============\n");
@@ -388,6 +445,7 @@ int main(void)
     t15_no_collectors();
     t16_report();
     t17_seed_idempotent();
+    t18_xor_combiner();
     printf("===============\n%s (%d failure%s)\n",
            failures ? "FAILED" : "ALL TESTS PASSED",
            failures, failures == 1 ? "" : "s");

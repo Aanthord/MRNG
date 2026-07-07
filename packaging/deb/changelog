@@ -1,3 +1,20 @@
+mrng (1.2.0) unstable; urgency=medium
+
+  * Dual-primitive doctrine: no single hash family is trusted. Every pool
+    operation now runs two independent chains - HMAC-SHA-256 and keyed
+    BLAKE2s (RFC 7693) - and output is the XOR of the two PRF streams
+    (robust PRF combiner). No SHA-3, no AES.
+  * New self-contained BLAKE2s core (blake2s.c/h) with keyed mode and
+    known-answer self-tests; init hard-fails unless BOTH cores pass.
+  * Jitter source now emits RAW timing samples (no hash conditioning),
+    so SP 800-90B health tests falsify the noise source itself; a stuck
+    or quantized clock now trips and loses credit.
+  * Environmental trace compaction moved to BLAKE2s.
+  * Corrected credit-rate documentation (units are bits per byte).
+  * New T18 combiner falsifier in the test suite.
+
+ -- Michael A. Doran Jr. <CHANGE-ME@pinnaclequantum.example>  Tue, 07 Jul 2026 12:00:00 +0300
+
 mrng (1.1.0) unstable; urgency=medium
 
   * Initial release.
